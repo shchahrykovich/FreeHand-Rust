@@ -3,7 +3,8 @@
 #
 #   scripts/publish.sh
 #
-# Every change must be committed and pushed first: the tag names the commit the image was built from.
+# Every change must be committed and pushed first: the tag names the commit the image was built from. At the end
+# the Homebrew tap gets the new version (scripts/update-tap.sh); FH_SKIP_TAP=1 leaves it.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=release-lib.sh
@@ -40,3 +41,7 @@ remote_size="$(curl -sfIL "$url" | awk 'tolower($1) == "content-length:" { n = $
 local_size="$(stat -f %z "$image")"
 [[ "$remote_size" == "$local_size" ]] || fh_die "uploaded size $remote_size differs from $local_size"
 fh_say "Published $url"
+
+if [[ "${FH_SKIP_TAP:-}" != "1" ]]; then
+    "$ROOT/scripts/update-tap.sh"
+fi

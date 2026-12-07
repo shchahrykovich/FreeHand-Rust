@@ -3,6 +3,7 @@ FH_APP_NAME="Freehand Rust"
 # not the Python desktop app's id (com.microsoft.freehand): this is another program
 FH_BUNDLE_ID="io.github.shchahrykovich.freehand-rust"
 FH_GH_REPO="${FH_GH_REPO:-shchahrykovich/FreeHand-Rust}"
+FH_TAP_REPO="${FH_TAP_REPO:-shchahrykovich/homebrew-apps}"
 FH_MIN_MACOS="13.0"
 
 # The version of [package] in Cargo.toml.

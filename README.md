@@ -11,6 +11,17 @@ not.
 > **Freehand has no sandbox.** The model's commands run with your permissions and nothing asks first. Use a
 > container or a VM for code you do not trust.
 
+## Install
+
+On a Mac with Apple Silicon (macOS 13 or newer), with [Homebrew](https://brew.sh):
+
+```bash
+brew install --cask shchahrykovich/apps/freehand-rust
+```
+
+This installs `Freehand Rust.app` (the window) and the `freehand` command. The app is signed and notarized. Or
+download the disk image from the [releases](https://github.com/shchahrykovich/FreeHand-Rust/releases).
+
 ## Build
 
 You need Rust 1.95 or newer. The port is built and tested on macOS. It targets Linux too, but no Linux build has
@@ -90,7 +101,9 @@ A release to GitHub (Apple Silicon only, macOS 13 or newer):
    in, or set `FH_NOTARIZE_ENV` to such a file. A "Developer ID Application" identity must be in the keychain.
 3. Run `scripts/publish.sh`. It builds the app signed with Developer ID and the hardened runtime, puts it in
    `dist/freehand-rust-<version>.dmg`, has Apple notarize it, staples the ticket, creates the release `v<version>`
-   with `gh`, uploads the image and checks its size.
+   with `gh`, uploads the image and checks its size. Last, `scripts/update-tap.sh` writes the new version and sha256
+   into `Casks/freehand-rust.rb` of [shchahrykovich/homebrew-apps](https://github.com/shchahrykovich/homebrew-apps)
+   (from `packaging/homebrew/freehand-rust.rb`) and pushes it.
 
 `scripts/release.sh [--notarize]` makes the disk image without publishing it. The version is not bumped by these
 scripts: it follows the upstream version (see AGENTS.md).
