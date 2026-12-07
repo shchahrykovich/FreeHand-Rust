@@ -1,0 +1,3 @@
+# Lines are at most 120 characters, as in the Python Freehand.
+max_width = 120
+use_small_heuristics = "Max"
