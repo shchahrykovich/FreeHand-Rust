@@ -16,10 +16,11 @@ not.
 On a Mac with Apple Silicon (macOS 13 or newer), with [Homebrew](https://brew.sh):
 
 ```bash
-brew install --cask shchahrykovich/apps/freehand-rust
+brew tap shchahrykovich/apps && brew trust shchahrykovich/apps && brew install --cask freehand-rust
 ```
 
-This installs `Freehand Rust.app` (the window) and the `freehand` command. The app is signed and notarized. Or
+Homebrew loads casks only from taps you trust, so the tap is added and trusted once. This installs
+`Freehand Rust.app` (the window) and the `freehand` command; `brew upgrade` updates it. The app is signed and notarized. Or
 download the disk image from the [releases](https://github.com/shchahrykovich/FreeHand-Rust/releases).
 
 ## Build
