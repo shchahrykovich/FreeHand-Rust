@@ -73,6 +73,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
+| `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
+| `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
 | `tests/fakes.py`, `tests/fake_providers.py` | [tests/agent_flow.rs](tests/agent_flow.rs) (fake HTTP server) |
 
 ## What is ported
@@ -89,6 +91,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Interactive mode: a line editor with the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
+| Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
 
 ## What is not ported
 
@@ -96,7 +99,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | --- | --- | --- |
 | Full-screen TUI (footer, context bar, completion menus) | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | the Rust REPL is a plain line editor |
 | `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
-| Browser interface, desktop app, workbench, terminals | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | |
+| Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | |
 | Lifecycle hooks | `hooks.py` | |

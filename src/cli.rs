@@ -168,12 +168,14 @@ pub enum Cmd {
     },
     /// list the skills a session here is told about
     Skills,
+    /// open the desktop window: projects, conversations and a composer, on the same sessions
+    App,
     /// run the session in $FREEHAND_SESSION (default /freehand) headless: the container mode of the runtime
     #[command(hide = true)]
     Run,
 }
 
-const COMMANDS: &[&str] = &["login", "logout", "status", "models", "sessions", "trace", "skills", "run", "help"];
+const COMMANDS: &[&str] = &["login", "logout", "status", "models", "sessions", "trace", "skills", "app", "run", "help"];
 const VALUE_OPTIONS: &[&str] = &["-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"];
 
 /// `freehand "fix the failing test"`: a first word that is not a subcommand is the session's first message. Returns
@@ -221,6 +223,18 @@ pub fn watch_interrupts(shared: &Arc<Shared>) {
     });
 }
 
+/// True when *exe* is the program of a macOS app bundle (`X.app/Contents/MacOS/`) and was given nothing to do:
+/// Finder opened the app, and the app is the window. In a terminal the bare command stays the interactive mode.
+pub fn opened_as_app(exe: Option<&Path>, args: &[String]) -> bool {
+    let Some(exe) = exe else { return false };
+    let macos = exe.parent();
+    let contents = macos.and_then(Path::parent);
+    let bundle = contents.and_then(Path::parent);
+    let in_bundle = macos.is_some_and(|d| d.ends_with("Contents/MacOS"))
+        && bundle.is_some_and(|b| b.extension().is_some_and(|e| e == "app"));
+    in_bundle && args.iter().all(|a| a.starts_with("-psn_"))
+}
+
 pub fn main(argv: Vec<String>) -> i32 {
     let (rest, first) = first_message(&argv);
     let mut full = vec!["freehand".to_string()];
@@ -255,6 +269,7 @@ pub fn main(argv: Vec<String>) -> i32 {
             Cmd::Sessions { action, id, all, limit, output, yes } => cmd_sessions(&action, id, all, limit, output, yes),
             Cmd::Trace { id, request, verify, output } => cmd_trace(id, request, verify, output),
             Cmd::Skills => cmd_skills(),
+            Cmd::App => cmd_app(args.resume.as_deref(), args.cont),
             Cmd::Run => agent::container_main(),
         };
     }
@@ -959,6 +974,39 @@ fn cmd_models(provider: Option<String>) -> i32 {
     }
 }
 
+/// The window. With `--resume ID` or `-c` it opens on that session, as `-p` would go on in it; an unknown ID stops
+/// here, before a window opens.
+fn cmd_app(resume: Option<&str>, cont: bool) -> i32 {
+    let cwd = std::env::current_dir().ok();
+    let session = match resume {
+        Some(id) if !id.is_empty() => match session::find(id) {
+            Some(found) => Some(found),
+            None => {
+                eprintln!("No single session matches '{id}' (see `freehand sessions --all`).");
+                return 2;
+            }
+        },
+        _ if cont || resume.is_some() => {
+            let here = cwd.as_deref().and_then(|c| session::for_cwd(c, false).first().map(|s| s.path.clone()));
+            if here.is_none() {
+                eprintln!("No earlier session in this directory; starting a new one.");
+            }
+            here
+        }
+        _ => None,
+    };
+    #[cfg(feature = "gui")]
+    {
+        crate::gui::run(cwd, session)
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = session;
+        eprintln!("This freehand was built without the window; build it with the \"gui\" feature (the default).");
+        2
+    }
+}
+
 // ---- sessions ----------------------------------------------------------------------------------- //
 
 fn cmd_sessions(action: &str, id: Option<String>, all: bool, limit: usize, output: Option<PathBuf>, yes: bool) -> i32 {
@@ -1149,6 +1197,19 @@ fn cmd_skills() -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_program_in_an_app_bundle_opens_the_window_when_given_nothing() {
+        let bundled = Path::new("/Applications/Freehand Rust.app/Contents/MacOS/freehand");
+        assert!(opened_as_app(Some(bundled), &[]));
+        // older macOS adds a process serial number when Finder opens an app
+        assert!(opened_as_app(Some(bundled), &["-psn_0_12345".to_string()]));
+        assert!(!opened_as_app(Some(bundled), &["-p".to_string(), "hi".to_string()]));
+        assert!(!opened_as_app(Some(Path::new("/usr/local/bin/freehand")), &[]));
+        assert!(!opened_as_app(Some(Path::new("/x/NotAnApp/Contents/MacOS/freehand")), &[]));
+        assert!(!opened_as_app(None, &[]));
+    }
+
     use super::*;
 
     fn v(args: &[&str]) -> Vec<String> {

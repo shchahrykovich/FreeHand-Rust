@@ -1,0 +1,816 @@
+//! The conversation and the composer under it, as the Python page draws them (web/app.css: `.you`, `.turn`,
+//! `.step`, `.say`, `#composer`).
+
+use super::icons;
+use super::md;
+use super::models;
+use super::theme::{self, Palette};
+use crate::chat::{Chat, EFFORTS};
+use crate::conversation::{Entry, Step, Work};
+use eframe::egui;
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{
+    Align, Color32, CornerRadius, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, Ui,
+};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The width of the conversation and of the composer (`#log > * { max-width: 760px }`).
+pub const COLUMN: f32 = 760.0;
+
+/// What the person asked for, applied by the app after drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Send(String),
+    Stop,
+    Model(String),
+    Effort(String),
+    RefreshModels,
+    OpenSettings,
+    Fork(PathBuf),
+    /// A new conversation in this folder; None: in no folder.
+    WorkIn(Option<PathBuf>),
+    AddFolder,
+}
+
+/// The models the picker offers for one provider.
+#[derive(Default)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// Parsed replies, by the hash of their text.
+pub type MdCache = HashMap<u64, Arc<Vec<md::Block>>>;
+
+fn parsed(cache: &mut MdCache, text: &str) -> Arc<Vec<md::Block>> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = h.finish();
+    if cache.len() > 400 {
+        cache.clear(); // a streamed reply leaves one entry per frame
+    }
+    cache.entry(key).or_insert_with(|| Arc::new(md::parse(text))).clone()
+}
+
+/// A centered column of at most COLUMN wide, with *pad* on each side when the room is short.
+pub fn column<R>(ui: &mut Ui, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let width = ui.available_width();
+    let inner = COLUMN.min(width - 2.0 * pad).max(200.0);
+    let side = ((width - inner) / 2.0).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(side);
+        ui.vertical(|ui| {
+            ui.set_width(inner);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A row of text cut to one line with "…".
+fn line(text: &str, font: egui::FontId, color: Color32, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::single_section(text.to_string(), TextFormat::simple(font, color));
+    job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
+    job
+}
+
+/// "18:11": the local time of a moment.
+fn clock(t: f64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
+}
+
+pub struct Shown<'a> {
+    pub chat: &'a Chat,
+    pub thinking: &'a str,
+    pub now: f64,
+}
+
+pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Vec<Action>) {
+    let p = theme::pal(ui);
+    let chat = s.chat;
+    let key = chat.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let busy = chat.busy();
+    ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt(("conv", &key)).show(ui, |ui| {
+        column(ui, 32.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(20.0);
+            let entries = &chat.conv.entries;
+            let mut ended: Option<f64> = None;
+            for (i, entry) in entries.iter().enumerate() {
+                ui.push_id(i, |ui| match entry {
+                    Entry::User { text, queued, shared } => {
+                        ui.add_space(if i == 0 { 0.0 } else { 18.0 });
+                        let tag = if *queued {
+                            Some("Sent while the model worked")
+                        } else if *shared {
+                            Some("You ran a command and shared its output")
+                        } else {
+                            None
+                        };
+                        user(ui, text, tag, *shared, &p);
+                        ui.add_space(18.0);
+                    }
+                    Entry::Work(w) => {
+                        ended = w.ended;
+                        work(ui, w, Id::unique(("work", &key, i)), s.thinking, s.now, &p);
+                    }
+                    Entry::Reply(text) => {
+                        ui.add_space(12.0);
+                        md::show(ui, &parsed(cache, text));
+                        let ends_turn = !matches!(entries.get(i + 1), Some(Entry::Work(_)) | Some(Entry::Reply(_)));
+                        if ends_turn && !(busy && i + 1 == entries.len()) {
+                            reply_foot(ui, text, chat.dir.clone(), ended, &p, actions);
+                        }
+                        ui.add_space(12.0);
+                    }
+                    Entry::Note { text, error } => {
+                        ui.add_space(8.0);
+                        let color = if *error { p.red } else { p.faint };
+                        ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap());
+                        ui.add_space(8.0);
+                    }
+                });
+            }
+            if busy && !matches!(entries.last(), Some(Entry::Work(_))) {
+                let secs = chat.started.map(|t| (s.now - t).max(0.0) as i64).unwrap_or(0);
+                working(ui, &format!("Working · {secs}s"), &p);
+            }
+            for q in &chat.queued {
+                ui.add_space(18.0);
+                user(ui, q, Some("Waiting for the model's next step"), false, &p);
+            }
+            if !busy && !chat.status.is_empty() {
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(RichText::new(&chat.status).font(theme::font(12.0)).color(p.faint)).wrap());
+            }
+            ui.add_space(32.0);
+        });
+    });
+}
+
+/// "Working · 12s", a light passing over it (`.working`, `.shimmer`).
+fn working(ui: &mut Ui, text: &str, p: &Palette) {
+    ui.add_space(14.0);
+    let t = ui.input(|i| i.time) as f32;
+    let chars: Vec<char> = text.chars().collect();
+    let mut job = LayoutJob::default();
+    let at = ((t / 2.4).fract() * 2.0 - 0.5) * chars.len() as f32;
+    for (k, c) in chars.iter().enumerate() {
+        let near = (1.0 - ((k as f32 - at).abs() / 4.0)).clamp(0.0, 1.0);
+        let color = p.muted.lerp_to_gamma(p.ink, near);
+        job.append(&c.to_string(), 0.0, TextFormat::simple(theme::font(13.0), color));
+    }
+    ui.label(job);
+    ui.ctx().request_repaint();
+}
+
+/// A person's message (`.you`): the width of the column, on the sidebar's colour.
+fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
+    Frame::new()
+        .fill(p.side)
+        .stroke(Stroke::new(1.0, if tag.is_some() && !mono { p.faint } else { p.hair }))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(tag) = tag {
+                ui.label(RichText::new(tag).font(theme::font(12.0)).color(p.faint));
+            }
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = ui.available_width();
+            let font = if mono { theme::mono(12.5) } else { theme::font(14.5) };
+            let shown = if mono { clip_lines(text, 20) } else { text.to_string() };
+            let size = font.size;
+            job.append(
+                &shown,
+                0.0,
+                TextFormat {
+                    font_id: font,
+                    color: p.ink,
+                    line_height: Some((size * 1.55).round()),
+                    ..Default::default()
+                },
+            );
+            ui.add(egui::Label::new(job).selectable(true));
+        });
+}
+
+fn clip_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= n {
+        return text.to_string();
+    }
+    format!("{}\n… {} more lines", lines[..n].join("\n"), lines.len() - n)
+}
+
+/// A small icon button (`.act`, `.icon`): the icon in *color*, ink and a tint when hovered.
+pub fn icon_button(ui: &mut Ui, name: &str, size: f32, box_size: f32, color: Color32, tip: &str) -> egui::Response {
+    let p = theme::pal(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(box_size, box_size), Sense::click());
+    let hot = r.hovered() || r.has_focus();
+    if hot {
+        ui.painter().rect_filled(rect, 6.0, p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    icons::paint(ui, rect, name, size, if hot { p.ink } else { color });
+    if tip.is_empty() {
+        r
+    } else {
+        r.on_hover_text(tip)
+    }
+}
+
+/// Under a turn's answer (`.say .foot`): copy, fork, and when it was written.
+fn reply_foot(ui: &mut Ui, text: &str, dir: Option<PathBuf>, ended: Option<f64>, p: &Palette, out: &mut Vec<Action>) {
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add_space(-6.0);
+        if icon_button(ui, "copy", 15.0, 25.0, p.faint, "Copy the answer").clicked() {
+            ui.ctx().copy_text(text.to_string());
+        }
+        if let Some(dir) = dir {
+            if icon_button(ui, "branch", 15.0, 25.0, p.faint, "Fork: a new conversation from here").clicked() {
+                out.push(Action::Fork(dir));
+            }
+        }
+        if let Some(t) = ended {
+            ui.add_space(6.0);
+            ui.label(RichText::new(clock(t)).font(theme::font(12.0)).color(p.faint));
+        }
+    });
+}
+
+/// A turn's work (`.turn`): one line, "Worked for 22s ›", that opens onto its steps. While the model works the
+/// steps are shown, with "Working · 3s" under them.
+fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
+    let running = w.ended.is_none();
+    ui.add_space(12.0);
+    let mut open = running || ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    if !running {
+        let font = theme::font(13.0);
+        let label = w.label(now);
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(label, font, p.muted));
+        let size = egui::vec2(galley.size().x + 18.0, 22.0);
+        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+        let color = if r.hovered() { p.ink } else { p.muted };
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.painter().galley_with_override_text_color(
+            egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+            galley.clone(),
+            color,
+        );
+        let chev = Rect::from_center_size(egui::pos2(rect.right() - 6.0, rect.center().y), egui::vec2(12.0, 12.0));
+        icons::paint(ui, chev, if open { "down" } else { "chev" }, 12.0, p.faint);
+        if r.clicked() {
+            open = !open;
+            ui.ctx().data_mut(|d| d.insert_temp(id, open));
+        }
+    }
+    if open {
+        ui.add_space(4.0);
+        let steps = |ui: &mut Ui| steps(ui, w, id, thinking, p);
+        if running {
+            steps(ui);
+            let secs = (now - w.started).max(0.0) as i64;
+            working(ui, &format!("Working · {secs}s"), p);
+        } else {
+            ScrollArea::vertical()
+                .id_salt(id.with("body"))
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, steps);
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.hair));
+            ui.add_space(6.0);
+        }
+    }
+}
+
+fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
+    let mut dots: Vec<egui::Pos2> = vec![];
+    for (k, step) in w.steps.iter().enumerate() {
+        ui.push_id(k, |ui| match step {
+            Step::Thought { title, body } => {
+                if thinking == "off" || (title.is_empty() && body.is_empty()) {
+                    return;
+                }
+                ui.add_space(4.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(18.0);
+                    ui.vertical(|ui| {
+                        if !title.is_empty() {
+                            ui.label(RichText::new(title).font(theme::font_medium(13.0)).color(p.soft));
+                        }
+                        if thinking == "full" && !body.is_empty() {
+                            let look = md::Look { size: 13.5, color: p.muted, weight: 400 };
+                            for b in md::parse(body) {
+                                if let md::Block::Paragraph(spans) = b {
+                                    md::text(ui, &spans, look);
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+            Step::Command { description, command, output, status } => {
+                if let Some(dot) = command_step(ui, description, command, output, status.as_deref(), id.with(k), p) {
+                    dots.push(dot);
+                }
+            }
+            Step::Event { text, warn } => {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(18.0);
+                    let color = if *warn { p.amber } else { p.faint };
+                    ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap());
+                });
+                ui.add_space(4.0);
+            }
+        });
+    }
+    // the thread from one dot's lower edge to the next one's upper edge
+    for pair in dots.windows(2) {
+        let x = pair[0].x;
+        ui.painter().vline(x, (pair[0].y + 5.0)..=(pair[1].y - 5.0), Stroke::new(1.0, p.hair));
+    }
+}
+
+/// A command (`.step`): a dot, what it does, its time; opened, the command and its output.
+fn command_step(
+    ui: &mut Ui,
+    description: &str,
+    command: &str,
+    output: &str,
+    status: Option<&str>,
+    id: Id,
+    p: &Palette,
+) -> Option<egui::Pos2> {
+    let running = status.is_none();
+    let failed = status.is_some_and(|s| !s.is_empty() && !s.starts_with("exit 0"));
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    ui.add_space(2.0);
+    let width = ui.available_width();
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+    let hot = r.hovered();
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let dot = egui::pos2(rect.left() + 3.5, rect.center().y);
+    let painter = ui.painter();
+    if running {
+        let t = ui.input(|i| i.time) as f32;
+        let alpha = 0.35 + 0.65 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.2).cos());
+        painter.circle_filled(dot, 4.25, p.pink.gamma_multiply(alpha));
+        ui.ctx().request_repaint();
+    } else if failed {
+        painter.circle_filled(dot, 4.25, p.red);
+    } else {
+        painter.circle(dot, 3.5, p.bg, Stroke::new(1.5, p.faint));
+    }
+    // the time, or what ended it: "exit 0, 0.1s" shows as "0.1s"
+    let shown = match status {
+        None => "running".to_string(),
+        Some(s) if !failed => s.rsplit(", ").next().unwrap_or(s).to_string(),
+        Some(s) => s.to_string(),
+    };
+    let status_color = if running {
+        p.pink
+    } else if failed {
+        p.red
+    } else {
+        p.faint
+    };
+    let status_galley = ui.fonts_mut(|f| f.layout_no_wrap(shown, theme::font(12.0), status_color));
+    let right = rect.right() - 16.0;
+    let sx = right - status_galley.size().x;
+    let text_left = rect.left() + 18.0;
+    let room = sx - text_left - 10.0;
+    let (title, font) = if description.is_empty() {
+        (command.lines().next().unwrap_or("").to_string(), theme::mono(12.5))
+    } else {
+        (description.to_string(), theme::font(13.0))
+    };
+    let color = if hot { p.ink } else { p.soft };
+    let galley = ui.fonts_mut(|f| f.layout_job(line(&title, font, color, room)));
+    let painter = ui.painter();
+    painter.galley(egui::pos2(text_left, rect.center().y - galley.size().y / 2.0), galley, color);
+    painter.galley(egui::pos2(sx, rect.center().y - status_galley.size().y / 2.0), status_galley, status_color);
+    let chev = Rect::from_center_size(egui::pos2(rect.right() - 6.0, rect.center().y), egui::vec2(12.0, 12.0));
+    icons::paint(ui, chev, if open { "down" } else { "chev" }, 12.0, p.faint);
+    if r.clicked() {
+        open = !open;
+        ui.ctx().data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        ui.horizontal_top(|ui| {
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                pre(ui, command, id.with("cmd"), p);
+                if !output.is_empty() {
+                    pre(ui, output, id.with("out"), p);
+                }
+            });
+        });
+    }
+    Some(dot)
+}
+
+/// Text as the page's `.step pre`: small mono on the code colour, scrolled past 200 points.
+fn pre(ui: &mut Ui, text: &str, id: Id, p: &Palette) {
+    ui.add_space(2.0);
+    Frame::new()
+        .fill(p.codebg)
+        .stroke(Stroke::new(1.0, p.hair))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ScrollArea::vertical().id_salt(id).max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = ui.available_width();
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: theme::mono(12.0),
+                        color: p.soft,
+                        line_height: Some(18.6),
+                        ..Default::default()
+                    },
+                );
+                ui.add(egui::Label::new(job).selectable(true));
+            });
+        });
+    ui.add_space(8.0);
+}
+
+pub fn composer_id() -> Id {
+    Id::unique("composer")
+}
+
+/// The message box (`#composer`) with the model chip and the send / stop button, and the hint under it.
+pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList, actions: &mut Vec<Action>) {
+    let p = theme::pal(ui);
+    let busy = chat.busy();
+    if let Some(problem) = chat.credentials_problem() {
+        Frame::new()
+            .fill(p.raised)
+            .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let first = problem.lines().next().unwrap_or("").to_string();
+                    ui.label(RichText::new(first).font(theme::font(13.0)).color(p.amber));
+                    let link = ui.add(
+                        egui::Label::new(RichText::new("Sign in…").font(theme::font(13.0)).color(p.ink).underline())
+                            .sense(Sense::click()),
+                    );
+                    if link.clicked() {
+                        actions.push(Action::OpenSettings);
+                    }
+                });
+            });
+        ui.add_space(8.0);
+    }
+    let focused = ui.ctx().memory(|m| m.has_focus(composer_id()));
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, if focused { p.faint } else { p.hair }))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 8 })
+        .shadow(egui::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(9) })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let hint = RichText::new("Ask anything, or describe a task").color(p.faint);
+            let max = (ui.ctx().content_rect().height() * 0.4).max(80.0);
+            ScrollArea::vertical().id_salt("composer-scroll").max_height(max).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    let edit = TextEdit::multiline(draft)
+                        .id(composer_id())
+                        .hint_text(hint)
+                        .font(theme::font(14.5))
+                        .text_color(p.ink)
+                        .frame(Frame::new())
+                        .margin(Margin { left: 0, right: 6, top: 4, bottom: 14 })
+                        .desired_rows(1)
+                        .desired_width(f32::INFINITY)
+                        .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+                    let r = ui.add(edit);
+                    let enter = r.has_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.alt);
+                    if enter && !draft.trim().is_empty() {
+                        actions.push(Action::Send(std::mem::take(draft).trim().to_string()));
+                    }
+                },
+            );
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let empty = draft.trim().is_empty();
+                    let stop = busy && empty;
+                    if send_button(ui, stop, empty && !busy, &p) {
+                        if stop {
+                            actions.push(Action::Stop);
+                        } else if !empty {
+                            actions.push(Action::Send(std::mem::take(draft).trim().to_string()));
+                        }
+                    }
+                    model_chip(ui, chat, models, busy, actions, &p);
+                });
+            });
+        });
+    let hint = if busy {
+        "Enter sends for the next step · Esc stops · Shift+Enter new line"
+    } else {
+        "Enter sends · Shift+Enter new line"
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(RichText::new(hint).font(theme::font(11.5)).color(p.faint));
+    });
+    if busy && ui.input(|i| i.key_pressed(Key::Escape)) {
+        actions.push(Action::Stop);
+    }
+}
+
+/// The round button (`.round`): an arrow to send, a square to stop; faded while there is nothing to send.
+fn send_button(ui: &mut Ui, stop: bool, faded: bool, p: &Palette) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), Sense::click());
+    let alpha = if faded {
+        0.28
+    } else if r.hovered() {
+        0.85
+    } else {
+        1.0
+    };
+    ui.painter().rect_filled(rect, 9.0, p.ink.gamma_multiply(alpha));
+    if stop {
+        ui.painter().rect_filled(Rect::from_center_size(rect.center(), egui::vec2(8.0, 8.0)), 1.5, p.bg);
+    } else {
+        icons::paint(ui, rect, "send", 16.0, p.bg);
+    }
+    if !faded {
+        ui.ctx().set_cursor_icon(if r.hovered() { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default });
+    }
+    let tip = if stop { "Stop (Esc)" } else { "Send (Enter)" };
+    r.on_hover_text(tip).clicked() && !faded
+}
+
+/// An effort as the page names it (app.js `effortName`): "Off" for none, "Extra high" for xhigh, otherwise the word
+/// with a capital.
+fn effort_label(e: &str) -> String {
+    match e {
+        "none" => return "Off".into(),
+        "xhigh" => return "Extra high".into(),
+        _ => {}
+    }
+    let mut c = e.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// The efforts the bar offers: the page's levels for a model it knows nothing about (app.js `effortsFor`), and the
+/// effort in use when it is not one of them, in its place among all levels.
+fn offered_efforts(effort: &str) -> Vec<&'static str> {
+    const OFFERED: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    EFFORTS.iter().copied().filter(|e| OFFERED.contains(e) || *e == effort).collect()
+}
+
+/// A popup menu under or over *r*. Not justified: egui would spread a wrapped line's words to both edges.
+pub fn menu(r: &egui::Response, p: &Palette) -> egui::Popup<'static> {
+    egui::Popup::menu(r).layout(egui::Layout::top_down(Align::Min)).frame(popup_frame(p))
+}
+
+/// The model chip (`#model`): the model's icon and name, the effort after it; opens the models panel.
+fn model_chip(ui: &mut Ui, chat: &Chat, models: &ModelList, busy: bool, actions: &mut Vec<Action>, p: &Palette) {
+    let model = chat.model();
+    let effort = chat.effort();
+    let name = models::label(&model);
+    let name_g = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font(12.5), p.ink));
+    let effort_g = ui.fonts_mut(|f| f.layout_no_wrap(effort_label(&effort), theme::font(12.5), p.muted));
+    let logo = icons::model(&model, 14.0, p.ink);
+    let w = 9.0 + logo.as_ref().map_or(0.0, |_| 20.0) + name_g.size().x + 5.0 + effort_g.size().x + 5.0 + 14.0 + 9.0;
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
+    let hot = r.hovered() && !busy;
+    if hot {
+        ui.painter().rect_filled(rect, 7.0, p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let mut x = rect.left() + 9.0;
+    let cy = rect.center().y;
+    if let Some(img) = logo {
+        img.paint_at(ui, Rect::from_center_size(egui::pos2(x + 7.0, cy), egui::vec2(14.0, 14.0)));
+        x += 20.0;
+    }
+    let (nw, nh) = (name_g.size().x, name_g.size().y);
+    ui.painter().galley(egui::pos2(x, cy - nh / 2.0), name_g, p.ink);
+    x += nw + 5.0;
+    let (ew, eh) = (effort_g.size().x, effort_g.size().y);
+    ui.painter().galley(egui::pos2(x, cy - eh / 2.0), effort_g, p.muted);
+    x += ew + 5.0;
+    icons::paint(ui, Rect::from_center_size(egui::pos2(x + 7.0, cy), egui::vec2(14.0, 14.0)), "down", 14.0, p.faint);
+    let r = r.on_hover_text(if busy { "Change the model when the model is not working" } else { model.as_str() });
+    if busy {
+        return;
+    }
+    menu(&r, p)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::TOP_END)
+        .gap(6.0)
+        .width(340.0)
+        .show(|ui| models_panel(ui, &model, &effort, models, actions, p));
+}
+
+pub fn popup_frame(p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.hair))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 115 } else { 20 }),
+        })
+}
+
+/// A row of a popup menu (`.pop button`): text and a tint when hovered; the one in use (*on*) in bold, tinted and
+/// checked in violet, as the models panel marks the current model.
+pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Response {
+    let p = theme::pal(ui);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+    if r.hovered() || on {
+        ui.painter().rect_filled(rect, 6.0, p.hover);
+    }
+    let font = if on { theme::font_semibold(13.0) } else { theme::font(13.0) };
+    let g = ui.fonts_mut(|f| f.layout_job(line(text, font, color, rect.width() - 40.0)));
+    let y = rect.center().y - g.size().y / 2.0;
+    ui.painter().galley(egui::pos2(rect.left() + 10.0, y), g, color);
+    if on {
+        let c = Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), egui::vec2(15.0, 15.0));
+        icons::paint(ui, c, "check", 15.0, p.violet);
+    }
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
+}
+
+/// Equal parts side by side on a tint, the chosen one raised (`.seg`); the value clicked, if any.
+pub fn segmented<'a>(ui: &mut Ui, value: &str, choices: &[(&'a str, String)], p: &Palette) -> Option<&'a str> {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, p.hover);
+    let inner = rect.shrink(2.0);
+    let widths = cell_widths(ui, choices, inner.width());
+    let mut picked = None;
+    let mut x = inner.left();
+    for (i, (v, text)) in choices.iter().enumerate() {
+        let cell = Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(widths[i], inner.height()));
+        x += widths[i] + 2.0;
+        // two controls side by side share a parent: their first choice tells their cells apart
+        let r = ui.interact(cell, Id::unique(("seg", choices[0].0, i)), Sense::click());
+        let on = *v == value;
+        if on {
+            ui.painter().rect_filled(cell.translate(egui::vec2(0.0, 1.0)), 6.0, Color32::from_black_alpha(46));
+            ui.painter().rect_filled(cell, 6.0, p.raised);
+        }
+        let color = if on || r.hovered() { p.ink } else { p.muted };
+        ui.painter().text(cell.center(), egui::Align2::CENTER_CENTER, text, theme::font(12.5), color);
+        if r.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if r.clicked() && !on {
+            picked = Some(*v);
+        }
+    }
+    picked
+}
+
+/// The widths of a bar's cells: each its text and some room, the space left shared out equally; when the texts do not
+/// fit, each in proportion to its text.
+fn cell_widths(ui: &Ui, choices: &[(&str, String)], width: f32) -> Vec<f32> {
+    let text: Vec<f32> = choices
+        .iter()
+        .map(|(_, t)| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), theme::font(12.5), Color32::WHITE).size().x) + 14.0)
+        .collect();
+    let room = width - 2.0 * (choices.len() as f32 - 1.0);
+    let sum: f32 = text.iter().sum();
+    if sum <= room {
+        let extra = (room - sum) / choices.len() as f32;
+        text.iter().map(|w| w + extra).collect()
+    } else {
+        text.iter().map(|w| w * room / sum).collect()
+    }
+}
+
+/// The models panel (`.pop.models`): a search, the models, the effort.
+fn models_panel(ui: &mut Ui, model: &str, effort: &str, models: &ModelList, out: &mut Vec<Action>, p: &Palette) {
+    let find_id = Id::unique("model-find");
+    let mut find = ui.ctx().data(|d| d.get_temp::<String>(find_id).unwrap_or_default());
+    Frame::new()
+        .fill(p.bg)
+        .stroke(Stroke::new(1.0, p.hair))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 16.0;
+            let r = ui.add(
+                TextEdit::singleline(&mut find)
+                    .hint_text(RichText::new("Search models").color(p.faint))
+                    .font(theme::font(13.0))
+                    .frame(Frame::new())
+                    .margin(Margin::ZERO)
+                    .desired_width(f32::INFINITY),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !find.trim().is_empty() {
+                out.push(Action::Model(find.trim().to_string()));
+                find.clear();
+                ui.close();
+            }
+        });
+    ui.add_space(4.0);
+    let q = find.trim().to_lowercase();
+    let mut listed = models.models.clone();
+    if !model.is_empty() && !listed.iter().any(|m| m == model) {
+        listed.insert(0, model.to_string());
+    }
+    listed.retain(|m| q.is_empty() || m.to_lowercase().contains(&q) || models::label(m).to_lowercase().contains(&q));
+    let note = |ui: &mut Ui, text: &str, color: Color32| {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.0)).color(color)).wrap());
+        });
+        ui.add_space(2.0);
+    };
+    if models.loading {
+        note(ui, "Looking for models…", p.faint);
+    }
+    if let Some(e) = &models.error {
+        note(ui, &clip_lines(e, 3), p.red);
+    }
+    ScrollArea::vertical().id_salt("model-list").max_height(260.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for m in &listed {
+            if menu_row(ui, &models::label(m), m == model, p.ink).on_hover_text(m).clicked() && m != model {
+                out.push(Action::Model(m.clone()));
+                ui.close();
+            }
+        }
+    });
+    ui.add_space(6.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.hair));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Reasoning effort").font(theme::font(11.5)).color(p.faint));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(6.0);
+            let r = ui.add(
+                egui::Label::new(RichText::new("Refresh the list").font(theme::font(11.5)).color(p.faint))
+                    .sense(Sense::click()),
+            );
+            if r.clicked() {
+                out.push(Action::RefreshModels);
+            }
+        });
+    });
+    ui.add_space(6.0);
+    let choices: Vec<(&str, String)> = offered_efforts(effort).into_iter().map(|e| (e, effort_label(e))).collect();
+    if let Some(level) = segmented(ui, effort, &choices, p) {
+        out.push(Action::Effort(level.to_string()));
+    }
+    ui.add_space(2.0);
+    ui.ctx().data_mut(|d| d.insert_temp(find_id, find));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn efforts_are_named_and_offered_as_on_the_python_page() {
+        assert_eq!(effort_label("none"), "Off");
+        assert_eq!(effort_label("xhigh"), "Extra high");
+        assert_eq!(effort_label("medium"), "Medium");
+        assert_eq!(offered_efforts("high"), ["low", "medium", "high", "xhigh", "max"]);
+        // an effort set elsewhere stays in the bar, in its place among the levels
+        assert_eq!(offered_efforts("none"), ["none", "low", "medium", "high", "xhigh", "max"]);
+    }
+}

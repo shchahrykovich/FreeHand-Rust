@@ -1,136 +1,13 @@
 //! The agent loop end to end against a fake model server on 127.0.0.1: no real API is called. Each test scripts the
 //! server's replies (Responses, Messages or Chat Completions streams) and checks what the agent sent and wrote.
 
+mod common;
+
+use common::*;
 use freehand::runtime::agent::{Agent, TurnError, NO_RESULT};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-const KEY_ENV: &str = "FH_TEST_KEY";
-const KEY: &str = "test-key-not-a-secret";
-
-/// One FREEHAND_HOME for the whole test binary (the variable is process-wide), and the fake key.
-fn setup() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap().keep();
-        std::env::set_var("FREEHAND_HOME", &dir);
-        std::env::set_var(KEY_ENV, KEY);
-        dir
-    })
-}
-
-#[derive(Debug, Clone)]
-struct Req {
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Value,
-}
-
-impl Req {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-    }
-}
-
-enum Reply {
-    Sse(String),
-    Status(u16, String),
-}
-
-struct Fake {
-    base: String,
-    requests: Arc<Mutex<Vec<Req>>>,
-}
-
-/// Serve the scripted replies, one per request, in order.
-fn serve(replies: Vec<Reply>) -> Fake {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(vec![]));
-    let seen = requests.clone();
-    std::thread::spawn(move || {
-        let mut replies = replies.into_iter();
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut first = String::new();
-            if reader.read_line(&mut first).is_err() {
-                continue;
-            }
-            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
-            let mut headers = vec![];
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let line = line.trim_end();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':') {
-                    headers.push((k.trim().to_string(), v.trim().to_string()));
-                }
-            }
-            let len: usize = headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .map(|(_, v)| v.parse().unwrap())
-                .unwrap_or(0);
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            seen.lock().unwrap().push(Req { path, headers, body });
-            let out = match replies.next() {
-                Some(Reply::Sse(text)) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: \
-                    close\r\n\r\n{text}"
-                ),
-                Some(Reply::Status(code, text)) => format!(
-                    "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: \
-                        close\r\n\r\n{text}",
-                    text.len()
-                ),
-                None => "HTTP/1.1 500 Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
-            };
-            let _ = stream.write_all(out.as_bytes());
-            let _ = stream.flush();
-        }
-    });
-    Fake { base, requests }
-}
-
-fn sse(events: &[Value]) -> String {
-    events.iter().map(|e| format!("data: {e}\n\n")).collect()
-}
-
-fn usage() -> Value {
-    json!({"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 200}, "output_tokens": 50,
-           "output_tokens_details": {"reasoning_tokens": 10}})
-}
-
-fn responses_call(call_id: &str, command: &str) -> Reply {
-    let args = json!({"command": command, "description": "Run a test command"}).to_string();
-    Reply::Sse(sse(&[
-        json!({"type": "response.output_item.done", "output_index": 0,
-               "item": {"type": "function_call", "id": "fc_1", "call_id": call_id, "name": "bash", "arguments": args}}),
-        json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6.1-sol",
-            "usage": usage()}}),
-    ]))
-}
-
-fn responses_text(text: &str) -> Reply {
-    Reply::Sse(sse(&[
-        json!({"type": "response.output_text.delta", "delta": text}),
-        json!({"type": "response.output_item.done", "output_index": 0,
-               "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text",
-                   "text": text}]}}),
-        json!({"type": "response.completed", "response": {"status": "completed", "model": "gpt-6.1-sol",
-            "usage": usage()}}),
-    ]))
-}
 
 /// A session directory with the given config (api_base, key variable and workdir filled in).
 fn session(fake: &Fake, mut config: Value, task: &str) -> (tempfile::TempDir, PathBuf) {
@@ -465,4 +342,26 @@ fn the_command_line_refuses_to_start_without_credentials() {
         std::fs::read_dir(home.path().join("sessions")).map(|d| d.count()).unwrap_or(0) == 0,
         "the session was removed"
     );
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn the_window_stops_before_opening_when_the_session_to_resume_is_unknown() {
+    let home = setup();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["--resume", "no-such-session", "app"])
+        .env("FREEHAND_HOME", home)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // a window that opens would wait for a person: close it, and fail
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() && start.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No single session matches 'no-such-session'"), "{out:?}");
 }

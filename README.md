@@ -13,12 +13,13 @@ not.
 
 ## Build
 
-You need Rust 1.87 or newer. The port is built and tested on macOS. It targets Linux too, but no Linux build has
+You need Rust 1.95 or newer. The port is built and tested on macOS. It targets Linux too, but no Linux build has
 been tested yet.
 
 ```bash
 cargo build --release            # the program is target/release/freehand
 cargo install --path .           # or install it into ~/.cargo/bin
+cargo build --release --no-default-features   # without the window (no egui), for a server or a container
 ```
 
 ## Sign in
@@ -43,10 +44,17 @@ freehand --provider anthropic --model claude-opus-5-5
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY --model MODEL
 freehand sessions                            # list, export or delete sessions
 freehand trace                               # what each model call sent and got back
+freehand app                                 # the window: projects, conversations, the model's work
+freehand -c app                              # the window, on the latest session in this directory
 ```
 
 In the interactive mode, `/help` lists the commands. `!command` runs a command yourself and shares its output with
 the model. Ctrl-C stops a turn, Ctrl-D leaves.
+
+`freehand app` is a native window (egui), drawn after the Python Freehand's browser interface: the same sidebar of
+projects, the same conversation view and the same composer. It reads and writes the same files as the Python
+version, so both list the same conversations, and both use the `web_theme`, `show_thinking` and `web_projects`
+settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles.
 
 ## Files
 
@@ -68,6 +76,24 @@ server on 127.0.0.1.
 
 The Python original is on the `Upstream` branch of this repository. [PORTING.md](PORTING.md) names the commit this
 port follows.
+
+## The macOS app
+
+`scripts/build-app.sh` builds `build/Freehand Rust.app` (ad-hoc signed: it runs on this Mac). Opened from Finder,
+the program in it opens the window; in a terminal, `Freehand Rust.app/Contents/MacOS/freehand` is the usual command.
+Its bundle id is `io.github.shchahrykovich.freehand-rust`, not the Python desktop app's.
+
+A release to GitHub (Apple Silicon only, macOS 13 or newer):
+
+1. Commit and push every change: the release tag names the commit the app was built from.
+2. Give the notary credentials: copy `scripts/notarize.env.example` to `.env.notarize` (ignored by git) and fill it
+   in, or set `FH_NOTARIZE_ENV` to such a file. A "Developer ID Application" identity must be in the keychain.
+3. Run `scripts/publish.sh`. It builds the app signed with Developer ID and the hardened runtime, puts it in
+   `dist/freehand-rust-<version>.dmg`, has Apple notarize it, staples the ticket, creates the release `v<version>`
+   with `gh`, uploads the image and checks its size.
+
+`scripts/release.sh [--notarize]` makes the disk image without publishing it. The version is not bumped by these
+scripts: it follows the upstream version (see AGENTS.md).
 
 ## License
 

@@ -5,9 +5,7 @@
 use crate::cli::{record_message, watch_interrupts, Cli};
 use crate::render::{self, Renderer};
 use crate::runtime::agent::{Agent, TurnError};
-use crate::runtime::providers::RESPONSES;
 use crate::session;
-use crate::util;
 use rustyline::error::ReadlineError;
 use serde_json::{json, Map, Value};
 use std::io::IsTerminal;
@@ -331,16 +329,6 @@ impl Repl {
         }
     }
 
-    /// Write keys of the in-memory config to the session's config.json, so a resumed session keeps them.
-    fn save_config(&self, keys: &[&str]) {
-        let path = self.dir.join("config.json");
-        let mut data = util::read_json(&path).unwrap_or(json!({}));
-        for k in keys {
-            data[*k] = self.agent.cfg.get(*k).cloned().unwrap_or(Value::Null);
-        }
-        let _ = util::write_json_ascii(&path, &data);
-    }
-
     fn command(&mut self, text: &str) -> Flow {
         let (name, arg) = text.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((text, ""));
         match name {
@@ -398,18 +386,13 @@ impl Repl {
                 }
             }
             "/model" => self.set_model(arg),
-            "/effort" => {
-                let levels = ["none", "low", "medium", "high", "xhigh", "max"];
-                if !levels.contains(&arg) {
+            "/effort" => match crate::chat::set_effort(&mut self.agent, &self.dir, arg) {
+                Ok(()) => self.say(&format!("Reasoning effort: {arg}.")),
+                Err(e) => {
                     let now = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
-                    self.say(&format!("Effort is {now}. Choose one of: {}.", levels.join(", ")));
-                } else {
-                    self.agent.cfg.insert("reasoning_effort".into(), json!(arg));
-                    self.save_config(&["reasoning_effort"]);
-                    let _ = session::save_setting("reasoning_effort", json!(arg));
-                    self.say(&format!("Reasoning effort: {arg}."));
+                    self.say(&format!("Effort is {now}. {e}"));
                 }
-            }
+            },
             "/thinking" => {
                 let mut r = self.renderer.lock().unwrap();
                 if ["off", "titles", "full"].contains(&arg) {
@@ -452,38 +435,11 @@ impl Repl {
             r.dim(&format!("Model: {} ({}). Switch with /model NAME.", self.agent.model(), self.agent.provider.name()));
             return;
         }
-        let model = arg.to_string();
-        // With a gateway the model's name picks the API; otherwise the session stays on its own API.
-        let target = match session::gateway() {
-            Some(gw) => session::gateway_route(&model, &gw),
-            None => Map::new(),
-        };
-        let provider = target.get("provider").and_then(Value::as_str).unwrap_or(self.agent.provider.name()).to_string();
-        let mut settings = session::model_changes(&self.agent.cfg, &model);
-        settings.extend(target.into_iter().filter(|(k, _)| k != "provider"));
-        if provider != self.agent.provider.name() {
-            if let Err(e) = self.agent.switch_api(&model, &provider, settings) {
-                self.renderer.lock().unwrap().error(&e);
-                return;
-            }
-        } else {
-            self.agent.cfg.insert("model".into(), json!(model));
-            self.agent.cfg.extend(settings);
+        if let Err(e) = crate::chat::switch_model(&mut self.agent, &self.dir, arg) {
+            self.renderer.lock().unwrap().error(&e);
+            return;
         }
-        self.save_config(&[
-            "model",
-            "provider",
-            "api_base",
-            "context_window",
-            "reasoning_effort",
-            "api_key_env",
-            "auth",
-        ]);
-        // the default of new sessions changes only when they use the same API
-        let settings = session::load_settings();
-        if settings.get("provider").and_then(Value::as_str).unwrap_or(RESPONSES) == self.agent.provider.name() {
-            let _ = session::save_setting("model", json!(model));
-        }
+        let model = arg;
         self.say(&format!("Model: {model}."));
     }
 

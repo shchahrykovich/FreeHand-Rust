@@ -3,6 +3,10 @@
 This repository incorporates or derives from the following third-party open-source works, whose licenses and notices
 are reproduced below. Runtime dependencies installed separately via PyPI or npm are governed by their own licenses.
 
+In this Rust port, Section 1 covers `assets/model-icons.json` (notice also in `assets/model-icons.LICENSE`), the copy
+of the Python `src/freehand/model-icons.json`. The other paths below name files of the Python Freehand (`Upstream`
+branch). Rust crates are governed by their own licenses (`Cargo.lock` lists them).
+
 ---
 
 ## 1. `@lobehub/icons-static-svg` and `models.dev`
