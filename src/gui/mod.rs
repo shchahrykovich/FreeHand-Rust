@@ -1001,7 +1001,7 @@ impl App {
         ui.add_space(14.0);
         let about = format!(
             "Freehand {} (Rust) · sessions and settings in {}",
-            crate::runtime::agent::VERSION,
+            crate::runtime::agent::RUST_VERSION,
             auth::home().display()
         );
         ui.label(RichText::new(about).font(theme::font(11.5)).color(p.faint));

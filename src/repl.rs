@@ -186,7 +186,7 @@ impl Repl {
         let info = session::info(&self.dir);
         let title = info.as_ref().map(|i| i.title.clone()).filter(|t| !t.is_empty());
         let mut r = self.renderer.lock().unwrap();
-        r.line("1", &format!("Freehand {} (Rust) · {}", crate::runtime::agent::VERSION, self.cwd.display()));
+        r.line("1", &format!("Freehand {} (Rust) · {}", crate::runtime::agent::RUST_VERSION, self.cwd.display()));
         match title {
             Some(t) if !self.fresh => r.dim(&format!("Resumed: {t} · {} items", self.agent.items.len())),
             _ => r.dim("Type a message, /help for commands, Ctrl-C stops a turn, Ctrl-D leaves."),

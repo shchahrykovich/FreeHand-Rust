@@ -37,7 +37,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// The upstream (Python) version this port follows. It goes where Python writes its version: `meta.json`, the
+/// User-Agent, the JSON events.
 pub const VERSION: &str = "0.1.3";
+/// The release of this port: `VERSION`, or `VERSION-r<N>` for a later release on the same upstream version.
+pub const RUST_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RETRY_DELAY_S: f64 = 0.2;
 pub const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 pub const LOCAL_REFUSED_TRIES: u32 = 3;
@@ -1956,7 +1960,7 @@ because waiting does not start a server"),
         let name = self.cfg.get("provider").and_then(Value::as_str).map(str::to_string);
         self.provider = providers::get(name.as_deref())?;
         self.load_prompt();
-        self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {VERSION}").as_bytes())));
+        self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {RUST_VERSION}").as_bytes())));
         if resumed {
             self.repair_tool_pairs();
         }

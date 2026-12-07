@@ -11,6 +11,7 @@ cask "freehand-rust" do
 
   livecheck do
     url :url
+    regex(/^v?(\d+(?:\.\d+)+(?:-r\d+)?)$/i)
     strategy :github_latest
   end
 

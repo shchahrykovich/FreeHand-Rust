@@ -119,4 +119,5 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
    It prints the same status line after each turn.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
-3. The Rust program reports `Freehand 0.1.3 (Rust)` in its banner. `meta.json` keeps `"version": "0.1.3"`, as in Python.
+3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.3-r1 (Rust)`
+   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.1.3"`, as in Python.

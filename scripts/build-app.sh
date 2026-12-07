@@ -27,6 +27,10 @@ done
 version="$(fh_version "$ROOT/Cargo.toml")"
 [[ -n "$version" ]] || fh_die "cannot read the version from Cargo.toml"
 APP="$out/$FH_APP_NAME.app"
+# macOS wants numbers in the bundle versions: 0.1.3-r2 is the short version 0.1.3 and the build 0.1.3.2.
+short_version="${version%%-r*}"
+bundle_version="$short_version.0"
+[[ "$version" == *-r* ]] && bundle_version="$short_version.${version##*-r}"
 
 fh_say "Building freehand $version"
 (cd "$ROOT" && cargo build --release --quiet)
@@ -35,7 +39,8 @@ fh_say "Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/target/release/freehand" "$APP/Contents/MacOS/freehand"
-sed -e "s|@VERSION@|$version|g" -e "s|@BUNDLE_ID@|$FH_BUNDLE_ID|g" -e "s|@APP_NAME@|$FH_APP_NAME|g" \
+sed -e "s|@SHORT_VERSION@|$short_version|g" -e "s|@BUNDLE_VERSION@|$bundle_version|g" \
+    -e "s|@BUNDLE_ID@|$FH_BUNDLE_ID|g" -e "s|@APP_NAME@|$FH_APP_NAME|g" \
     -e "s|@MIN_MACOS@|$FH_MIN_MACOS|g" "$ROOT/scripts/Info.plist.in" > "$APP/Contents/Info.plist"
 plutil -lint -s "$APP/Contents/Info.plist"
 

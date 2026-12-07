@@ -1,7 +1,7 @@
 //! Command line entry point: the interactive session, headless runs and the subcommands.
 
 use crate::render::{self, JsonEvents, Renderer, JSON_SCHEMA};
-use crate::runtime::agent::{self, Agent, TurnError, VERSION};
+use crate::runtime::agent::{self, Agent, TurnError, RUST_VERSION, VERSION};
 use crate::runtime::calltrace;
 use crate::runtime::http;
 use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
@@ -44,7 +44,8 @@ pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
 ];
 
 #[derive(Parser, Debug)]
-#[command(name = "freehand", version = VERSION, about = "An agent harness that leaves the decisions to the model. Run \
+#[command(name = "freehand", version = RUST_VERSION)]
+#[command(about = "An agent harness that leaves the decisions to the model. Run \
 without a command for an interactive session in the current directory.")]
 pub struct Cli {
     /// run TASK without the interactive UI; activity goes to stderr, the final summary to stdout. `-p -` reads TASK

@@ -52,8 +52,17 @@ Both values must be `True`.
   compaction or approval prompt.
 - A change in behaviour comes with a test. A bug fix starts with a test that fails. Never call a real model API from
   a test.
-- The version is `version` in `Cargo.toml` and `VERSION` in `src/runtime/agent.rs`. They must match each other and
-  the upstream version the port follows.
+- `VERSION` in `src/runtime/agent.rs` is the upstream version the port follows; it goes where Python writes its
+  version (`meta.json`, the User-Agent, the JSON events). `version` in `Cargo.toml` is the release of the port:
+  `VERSION`, or `VERSION-r<N>` for the Nth later release on the same upstream version (Homebrew upgrades only when
+  the version changes). The banner, the window and `--version` show it. `scripts/bump-version.sh` sets both.
+
+## Release
+
+1. `scripts/bump-version.sh`, commit, `git push origin main`.
+2. `scripts/publish.sh`: builds, signs and notarizes the disk image, creates the GitHub release `v<version>` and
+   updates the Homebrew cask in `shchahrykovich/homebrew-apps` (`scripts/update-tap.sh`).
+   `FH_RELEASE_NOTES` sets the release text.
 - Lines are at most 120 characters (`tests/repo_rules.rs` checks the Rust files). Comments say why, not what.
 - Never write credentials, tokens or the contents of `~/.freehand/auth.json` to a log, transcript or test fixture.
 - Do not commit temporary debugging or reproduction artifacts.
