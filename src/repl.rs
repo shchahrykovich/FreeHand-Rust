@@ -1,14 +1,14 @@
-//! The interactive session: a line editor, the conversation printed as it streams, Ctrl-C to stop a turn, and the
-//! slash commands. The Python Freehand's full-screen interface (rewind, file snapshots, pickers, themes) is not ported;
-//! the commands below act on the same session files.
+//! The interactive session: the input box of `tui`, the conversation printed as it streams, Ctrl-C to stop a turn,
+//! and the slash commands. Most of the Python Freehand's full-screen interface (rewind, file snapshots, themes) is not
+//! ported; the commands below act on the same session files.
 
 use crate::cli::{record_message, watch_interrupts, Cli};
 use crate::render::{self, Renderer};
 use crate::runtime::agent::{Agent, TurnError};
 use crate::session;
-use rustyline::error::ReadlineError;
+use crate::tui;
 use serde_json::{json, Map, Value};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -22,12 +22,12 @@ pub const HELP: &[(&str, &str)] = &[
     ("/resume", "switch to an earlier session (/resume ID)"),
     ("/rename", "give this session a title"),
     ("/status", "model, credentials, context and cost of this session"),
-    ("/model", "switch the model (/model NAME)"),
+    ("/model", "switch the model: pick from a list, or /model NAME"),
     ("/effort", "reasoning effort: none, low, medium, high, xhigh or max"),
     ("/usage", "this session's tokens and cost"),
     ("/skills", "the skills a new session here is told about"),
     ("/help", "commands and keys"),
-    ("/quit", "leave (Ctrl-D also works)"),
+    ("/quit", "leave (Ctrl-D or Ctrl-C twice also work)"),
 ];
 
 /// The first time in a folder: whether the person trusts what is in it. None when they backed out.
@@ -159,6 +159,8 @@ pub struct Repl {
     renderer: Arc<Mutex<Renderer>>,
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
+    /// The models the picker offers, fetched once.
+    models: Option<Vec<(String, String)>>,
 }
 
 impl Repl {
@@ -171,7 +173,7 @@ impl Repl {
         let r2 = renderer.clone();
         agent.observer = Some(Box::new(move |k, v| r2.lock().unwrap().observe(k, v)));
         let fresh = agent.items.is_empty();
-        Ok(Repl { dir: dir.to_path_buf(), cwd: cwd.to_path_buf(), agent, renderer, fresh })
+        Ok(Repl { dir: dir.to_path_buf(), cwd: cwd.to_path_buf(), agent, renderer, fresh, models: None })
     }
 
     fn say(&self, text: &str) {
@@ -182,41 +184,59 @@ impl Repl {
         self.agent.cfg.get("project_instructions") != Some(&json!(false))
     }
 
+    /// The logo with the name, the slogan, the model and the folder; then the resumed conversation's title and a
+    /// missing credential.
     fn banner(&self) {
         let info = session::info(&self.dir);
         let title = info.as_ref().map(|i| i.title.clone()).filter(|t| !t.is_empty());
+        let width = crossterm::terminal::size().map(|(w, _)| w as usize).unwrap_or(80);
+        let room = tui::banner_room(width);
+        let effort = self.agent.cfg.get("reasoning_effort").and_then(Value::as_str).unwrap_or("").to_string();
+        let parts: Vec<String> = [self.agent.model(), effort].into_iter().filter(|p| !p.is_empty()).collect();
+        let provider = self.agent.provider.name();
+        let extra = if provider == crate::runtime::providers::RESPONSES { vec![] } else { vec![provider.to_string()] };
+        let home = std::env::var("HOME").ok();
+        let lines = [
+            tui::about_line(&parts, &extra, room),
+            tui::short_place(&self.cwd.to_string_lossy(), home.as_deref(), room),
+        ];
+        let version = format!("{} (Rust)", crate::runtime::agent::RUST_VERSION);
         let mut r = self.renderer.lock().unwrap();
-        r.line("1", &format!("Freehand {} (Rust) · {}", crate::runtime::agent::RUST_VERSION, self.cwd.display()));
-        match title {
-            Some(t) if !self.fresh => r.dim(&format!("Resumed: {t} · {} items", self.agent.items.len())),
-            _ => r.dim("Type a message, /help for commands, Ctrl-C stops a turn, Ctrl-D leaves."),
-        }
-        r.dim(&render::status_text(&self.agent));
+        r.close_line();
         drop(r);
+        let mut out = std::io::stdout();
+        for row in tui::banner_rows(&version, &lines, width) {
+            let _ = writeln!(out, "{row}");
+        }
+        let _ = writeln!(out);
+        let _ = out.flush();
+        if let Some(t) = title.filter(|_| !self.fresh) {
+            self.say(&format!("Resumed: {t} · {} items", self.agent.items.len()));
+        }
         if let Some(problem) = session::credentials_problem(&self.agent.cfg) {
             self.renderer.lock().unwrap().warn(&problem);
         }
     }
 
     pub fn run(&mut self, first: Option<String>) -> i32 {
+        if std::io::stdout().is_terminal() {
+            // start on a clean page, as the Python Freehand: the shell commands before are gone, the welcome on top
+            print!("\x1b[2J\x1b[3J\x1b[H");
+        }
         self.banner();
-        let mut ed = match rustyline::DefaultEditor::new() {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("{e}");
-                return 1;
-            }
-        };
         let history = crate::runtime::auth::home().join("history.txt");
-        let _ = ed.load_history(&history);
+        let mut input = tui::Input::new(tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default()));
         let mut pending = first;
         loop {
             let line = match pending.take() {
                 Some(l) => l,
-                None => match ed.readline("› ") {
-                    Ok(l) => l,
-                    Err(ReadlineError::Interrupted) => continue,
-                    Err(ReadlineError::Eof) => break,
+                None => match tui::read_line(&mut input, &render::footer(&self.agent)) {
+                    Ok(tui::Read::Line(l)) => l,
+                    Ok(tui::Read::Quit) => break,
+                    Ok(tui::Read::Model) => {
+                        self.choose_model();
+                        continue;
+                    }
                     Err(e) => {
                         eprintln!("{e}");
                         break;
@@ -227,7 +247,6 @@ impl Repl {
             if text.is_empty() {
                 continue;
             }
-            let _ = ed.add_history_entry(text);
             if let Some(rest) = text.strip_prefix('!') {
                 self.shell(rest.trim());
             } else if text.starts_with('/') {
@@ -239,8 +258,7 @@ impl Repl {
                 self.send(text);
             }
         }
-        let _ = std::fs::create_dir_all(history.parent().unwrap());
-        let _ = ed.save_history(&history);
+        let _ = tui::write_history(&history, &input.history, 1000);
         0
     }
 
@@ -429,10 +447,31 @@ impl Repl {
         Flow::Go
     }
 
+    /// The model picker: the provider's models, fetched the first time.
+    fn choose_model(&mut self) {
+        if self.models.is_none() {
+            self.say("Listing the models…");
+            match session_models(&self.agent) {
+                Ok(list) => self.models = Some(list),
+                Err(e) => {
+                    self.renderer.lock().unwrap().error(&e);
+                    self.say("Name the model instead: /model NAME.");
+                    return;
+                }
+            }
+        }
+        let items = self.models.clone().unwrap_or_default();
+        let mut picker = tui::Picker::new("Switch model", items, &self.agent.model());
+        match tui::pick(&mut picker) {
+            Ok(Some(model)) if model != self.agent.model() => self.set_model(&model),
+            Ok(_) => {}
+            Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
+        }
+    }
+
     fn set_model(&mut self, arg: &str) {
         if arg.is_empty() {
-            let mut r = self.renderer.lock().unwrap();
-            r.dim(&format!("Model: {} ({}). Switch with /model NAME.", self.agent.model(), self.agent.provider.name()));
+            self.choose_model();
             return;
         }
         if let Err(e) = crate::chat::switch_model(&mut self.agent, &self.dir, arg) {
@@ -456,27 +495,21 @@ impl Repl {
     }
 }
 
+/// The models of the session's own API, asked with the credential its calls use: (slug, display name).
+fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
+    let name = agent.provider.name();
+    let default_base = crate::runtime::providers::defaults(name).0;
+    let base = agent.cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(default_base);
+    let token = agent.credentials(false).map_err(|e| format!("{e:?}"))?.0;
+    if token.is_none() && base.trim_end_matches('/') == default_base.trim_end_matches('/') {
+        return Err(session::credentials_problem(&agent.cfg).unwrap_or_else(|| "No credential.".into()));
+    }
+    let list = crate::cli::fetch_models(name, &token.unwrap_or_default(), base)
+        .map_err(|e| format!("Could not list the models at {base}: {e}"))?;
+    Ok(list.into_iter().map(|(slug, n, _)| (slug, n)).collect())
+}
+
 enum Flow {
     Go,
     Quit,
-}
-
-#[cfg(test)]
-mod tests {
-    use rustyline::history::History;
-
-    /// The REPL keeps its input history in $FREEHAND_HOME/history.txt: loading and saving it must work (it panicked
-    /// with "not implemented" when rustyline was built without its file history feature).
-    #[test]
-    fn input_history_round_trips_through_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.txt");
-        let mut ed = rustyline::DefaultEditor::new().unwrap();
-        assert!(ed.load_history(&path).is_err()); // no file yet
-        ed.add_history_entry("hello").unwrap();
-        ed.save_history(&path).unwrap();
-        let mut again = rustyline::DefaultEditor::new().unwrap();
-        again.load_history(&path).unwrap();
-        assert_eq!(again.history().len(), 1);
-    }
 }

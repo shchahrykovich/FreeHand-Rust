@@ -72,6 +72,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `src/freehand/session.py`, `connections.py` | [src/session.rs](src/session.rs) |
 | `src/freehand/cli.py` | [src/cli.rs](src/cli.rs) |
 | `src/freehand/ui.py` (`Renderer`, `JsonEvents`, `run_headless`, the REPL) | [src/render.rs](src/render.rs), [src/repl.rs](src/repl.rs), `run_headless` in [src/cli.rs](src/cli.rs) |
+| `src/freehand/tui.py` (the input between two rules, the footer, the `?` shortcuts, Ctrl-C twice to quit, the model picker) | [src/tui.rs](src/tui.rs), a smaller part of it; the input is pinned to the bottom of the terminal |
+| `src/freehand/brand.py` (the logo's f in braille, the name and the slogan in the welcome) | [src/tui.rs](src/tui.rs) (`banner_rows`), in the dark palette's colours only |
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
@@ -88,7 +90,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1) | ported |
-| Interactive mode: a line editor with the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
+| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md`/`CLAUDE.md`, skills), project trust | ported |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -97,7 +99,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| Full-screen TUI (footer, context bar, completion menus) | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | the Rust REPL is a plain line editor |
+| The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, completion menus for `/` and `@`, Esc to stop, search, rewind | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` draws only the input and its footer, and only between turns |
 | `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
@@ -115,7 +117,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 
 ## Known differences
 
-1. The interactive mode is a line editor ([rustyline](https://crates.io/crates/rustyline)), not prompt_toolkit.
+1. The interactive mode draws its input with [crossterm](https://crates.io/crates/crossterm), not prompt_toolkit,
+   and only between turns: while the model works the terminal is in its normal mode, and Ctrl-C stops the turn.
    It prints the same status line after each turn.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).

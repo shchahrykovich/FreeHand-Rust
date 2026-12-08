@@ -118,6 +118,26 @@ pub fn status_text(agent: &Agent) -> String {
     )
 }
 
+/// The footer under the input: "claude-opus-5-5 · high" on the left, "12% context · $0.40" on the right.
+pub fn footer(agent: &Agent) -> crate::tui::Footer {
+    let effort = agent.cfg.get("reasoning_effort").map(py).unwrap_or_default();
+    let last = agent.meta.get("last_context_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let window = agent.cfg.get("context_window").and_then(Value::as_i64);
+    footer_text(&agent.model(), &effort, last, window, &cost_text(agent, false))
+}
+
+fn footer_text(model: &str, effort: &str, last: i64, window: Option<i64>, cost: &str) -> crate::tui::Footer {
+    let model = if effort.is_empty() || effort == "None" { model.to_string() } else { format!("{model} · {effort}") };
+    let mut right = vec![];
+    if let Some(w) = window.filter(|w| *w > 0) {
+        right.push(format!("{:.0}% context", 100.0 * last as f64 / w as f64));
+    }
+    if !cost.is_empty() {
+        right.push(cost.to_string());
+    }
+    crate::tui::Footer { model, right: right.join(" · ") }
+}
+
 /// `freehand -p --json`: one JSON object per line on stdout for what the agent does.
 pub struct JsonEvents<W: Write + Send> {
     pub out: W,
@@ -395,6 +415,14 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_footer_names_the_model_and_effort_and_shows_context_and_cost() {
+        let f = footer_text("claude-opus-5-5", "high", 120_000, Some(1_000_000), "$0.40");
+        assert_eq!((f.model.as_str(), f.right.as_str()), ("claude-opus-5-5 · high", "12% context · $0.40"));
+        let f = footer_text("gpt-6.1-sol", "None", 0, None, "");
+        assert_eq!((f.model.as_str(), f.right.as_str()), ("gpt-6.1-sol", ""));
     }
 
     #[test]

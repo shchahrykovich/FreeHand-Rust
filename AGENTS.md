@@ -34,9 +34,10 @@ Both values must be `True`.
 ## Layout
 
 - `src/runtime/`: the agent loop (`agent.rs`), the providers (`providers/`), compaction, sign-in, call trace, HTTP.
-  This part must not depend on the interface (`cli.rs`, `repl.rs`, `render.rs`).
+  This part must not depend on the interface (`cli.rs`, `repl.rs`, `render.rs`, `tui.rs`).
 - `src/session.rs`: sessions, settings, connections, the first message's context block.
-- `src/cli.rs`: the command line and the headless mode. `src/repl.rs` and `src/render.rs`: the interactive mode.
+- `src/cli.rs`: the command line and the headless mode. `src/repl.rs`, `src/render.rs` and `src/tui.rs` (the input
+  box, its footer, the `?` shortcuts, the model picker): the interactive mode.
 - `src/pyjson.rs`: JSON output that is byte-identical to Python's `json.dumps`.
 - `src/prompt.md`: the system prompt, the same text as the Python `src/freehand/prompt.md`.
 - `tests/agent_flow.rs`: offline end-to-end tests. A fake HTTP server on 127.0.0.1 scripts the model APIs.

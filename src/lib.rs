@@ -11,4 +11,5 @@ pub mod render;
 pub mod repl;
 pub mod runtime;
 pub mod session;
+pub mod tui;
 pub mod util;
