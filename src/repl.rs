@@ -14,17 +14,17 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub const HELP: &[(&str, &str)] = &[
-    ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
-    ("/context", "open the model's editable transcript in $EDITOR"),
-    ("/thinking", "show the model's reasoning summaries: off, titles or full"),
-    ("/export", "save this session as Markdown (/export notes.md)"),
     ("/new", "start a new session in this directory"),
     ("/resume", "switch to an earlier session (/resume ID)"),
+    ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
     ("/rename", "give this session a title"),
     ("/status", "model, credentials, context and cost of this session"),
     ("/model", "switch the model: pick from a list, or /model NAME"),
     ("/effort", "reasoning effort: none, low, medium, high, xhigh or max"),
     ("/usage", "this session's tokens and cost"),
+    ("/thinking", "show the model's reasoning summaries: off, titles or full"),
+    ("/context", "open the model's editable transcript in $EDITOR"),
+    ("/export", "save this session as Markdown (/export notes.md)"),
     ("/skills", "the skills a new session here is told about"),
     ("/help", "commands and keys"),
     ("/quit", "leave (Ctrl-D or Ctrl-C twice also work)"),
@@ -225,7 +225,8 @@ impl Repl {
         }
         self.banner();
         let history = crate::runtime::auth::home().join("history.txt");
-        let mut input = tui::Input::new(tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default()));
+        let saved = tui::load_history(&std::fs::read_to_string(&history).unwrap_or_default());
+        let mut input = tui::Input::new(saved).with_commands(HELP);
         let mut pending = first;
         loop {
             let line = match pending.take() {

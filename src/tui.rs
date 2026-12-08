@@ -15,6 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// The keys `?` lists. Only what this port does: the Python list has keys for features that are not ported.
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("/", "commands"),
+    ("tab", "complete a command"),
     ("!", "shell command"),
     ("enter", "send"),
     ("alt+enter", "new line"),
@@ -33,6 +34,9 @@ const PLACEHOLDER: &str = "Ask anything · / commands · ! shell command";
 const AGAIN: &str = "Press Ctrl-C again to quit";
 const AGAIN_FOR: Duration = Duration::from_millis(1500);
 const PICKER_ROWS: usize = 10;
+const MENU_ROWS: usize = 8;
+/// Commands that are nothing without what follows them: Enter in the menu writes them and waits for the rest.
+const NEEDS_ARG: &[&str] = &["/rename"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Key {
@@ -56,6 +60,7 @@ pub enum Key {
     Redraw,
     Model,
     Paste(String),
+    Tab,
 }
 
 /// A terminal event as one of the keys above; None for what the input does not use.
@@ -100,7 +105,7 @@ pub fn key_of(ev: &Event) -> Option<Key> {
         KeyCode::Up => Key::Up,
         KeyCode::Down => Key::Down,
         KeyCode::Esc => Key::Esc,
-        KeyCode::Tab => Key::Char(' '),
+        KeyCode::Tab => Key::Tab,
         _ => return None,
     })
 }
@@ -125,6 +130,12 @@ pub struct Input {
     draft: String,
     last_ctrl_c: Option<Instant>,
     flash: Option<(String, Instant)>,
+    /// The slash commands the menu offers: (name, what it does).
+    pub commands: Vec<(String, String)>,
+    /// The marked row of the menu.
+    pub menu_at: usize,
+    /// Esc closed the menu; typing opens it again.
+    menu_closed: bool,
 }
 
 impl Input {
@@ -138,7 +149,42 @@ impl Input {
             draft: String::new(),
             last_ctrl_c: None,
             flash: None,
+            commands: vec![],
+            menu_at: 0,
+            menu_closed: false,
         }
+    }
+
+    pub fn with_commands(mut self, commands: &[(&str, &str)]) -> Input {
+        self.commands = commands.iter().map(|(c, about)| (c.to_string(), about.to_string())).collect();
+        self
+    }
+
+    /// The commands that match what is typed before the cursor, as indexes into `commands`: those that start with
+    /// it, then those that have it inside (tui.py's _suggest).
+    pub fn menu(&self) -> Vec<usize> {
+        let before = &self.text[..self.at];
+        if !before.starts_with('/') || before.contains(char::is_whitespace) {
+            return vec![];
+        }
+        let starts: Vec<usize> = (0..self.commands.len()).filter(|&i| self.commands[i].0.starts_with(before)).collect();
+        let inside = (0..self.commands.len())
+            .filter(|&i| before.len() > 1 && self.commands[i].0[1..].contains(&before[1..]) && !starts.contains(&i));
+        starts.iter().copied().chain(inside).collect()
+    }
+
+    pub fn menu_visible(&self) -> bool {
+        !self.menu_closed && !self.menu().is_empty()
+    }
+
+    /// The marked command in place of what was typed before the cursor.
+    fn accept_menu(&mut self) -> String {
+        let menu = self.menu();
+        let command = self.commands[menu[self.menu_at.min(menu.len() - 1)]].0.clone();
+        self.text = command.clone() + &self.text[self.at..];
+        self.at = command.len();
+        self.menu_closed = true;
+        command
     }
 
     /// A short note in the footer, in place of the hint, until *until*.
@@ -215,6 +261,45 @@ impl Input {
     }
 
     pub fn handle(&mut self, key: Key, now: Instant) -> Outcome {
+        if self.menu_visible() {
+            let rows = self.menu().len();
+            match key {
+                Key::Up => {
+                    self.menu_at = (self.menu_at + rows - 1) % rows;
+                    return Outcome::Edit;
+                }
+                Key::Down => {
+                    self.menu_at = (self.menu_at + 1) % rows;
+                    return Outcome::Edit;
+                }
+                Key::Esc => {
+                    self.menu_closed = true;
+                    return Outcome::Edit;
+                }
+                Key::Tab => {
+                    self.accept_menu();
+                    return Outcome::Edit;
+                }
+                Key::Enter => {
+                    let command = self.accept_menu();
+                    if NEEDS_ARG.contains(&command.as_str()) {
+                        self.insert(" ");
+                        return Outcome::Edit;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let before = self.text.clone();
+        let outcome = self.edit(key, now);
+        if self.text != before {
+            self.menu_at = 0;
+            self.menu_closed = false;
+        }
+        outcome
+    }
+
+    fn edit(&mut self, key: Key, now: Instant) -> Outcome {
         if key == Key::Char('?') && self.text.is_empty() {
             self.help = !self.help;
             return Outcome::Edit;
@@ -299,7 +384,7 @@ impl Input {
                     self.history_step(false);
                 }
             }
-            Key::Esc | Key::Redraw => {}
+            Key::Esc | Key::Redraw | Key::Tab => {}
         }
         Outcome::Edit
     }
@@ -443,6 +528,34 @@ fn help_rows(width: usize) -> Vec<String> {
         .collect()
 }
 
+/// The commands that match what is typed, the one Enter takes marked; MENU_ROWS at most, scrolled to the mark.
+fn menu_rows(input: &Input, width: usize) -> Vec<String> {
+    let menu = input.menu();
+    let at = input.menu_at.min(menu.len().saturating_sub(1));
+    let label_w = menu.iter().map(|&i| width_of(&input.commands[i].0)).max().unwrap_or(0).min(40) + 3;
+    let start = at.saturating_sub(MENU_ROWS / 2).min(menu.len().saturating_sub(MENU_ROWS));
+    let mut rows: Vec<String> = menu
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(MENU_ROWS)
+        .map(|(row, &i)| {
+            let (name, about) = &input.commands[i];
+            let label = format!("{name:<label_w$}");
+            let about = if width >= label_w + 16 { fit(about, width - label_w - 4) } else { String::new() };
+            if row == at {
+                paint("36;1", " ❯ ") + &paint("36;1", &label) + &paint("2", &about)
+            } else {
+                "   ".to_string() + &label + &paint("2", &about)
+            }
+        })
+        .collect();
+    if menu.len() > MENU_ROWS {
+        rows.push(paint("2", &format!("   {} of {} · ↑↓ for more", at + 1, menu.len())));
+    }
+    rows
+}
+
 pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -> Frame {
     let width = width.max(10);
     let rule = paint("2", &"─".repeat(width));
@@ -458,7 +571,9 @@ pub fn input_frame(input: &Input, width: usize, footer: &Footer, now: Instant) -
     }
     let cursor = (1 + crow, 2 + ccol);
     rows.push(rule);
-    if input.help {
+    if input.menu_visible() {
+        rows.extend(menu_rows(input, width));
+    } else if input.help {
         rows.extend(help_rows(width));
     } else {
         let (hint, flash) = match input.flash_text(now) {
@@ -964,6 +1079,106 @@ mod tests {
         assert_eq!(short_place("/Users/me/code/app", Some("/Users/me"), 80), "~/code/app");
         assert_eq!(short_place("/Users/meme/app", Some("/Users/me"), 80), "/Users/meme/app");
         assert_eq!(short_place("/very/long/path/to/project", None, 10), "…o/project");
+    }
+
+    const COMMANDS: &[(&str, &str)] = &[
+        ("/new", "start a new session"),
+        ("/resume", "switch to an earlier session"),
+        ("/rename", "give this session a title"),
+        ("/model", "switch the model"),
+        ("/help", "commands and keys"),
+    ];
+
+    fn names(input: &Input) -> Vec<&str> {
+        input.menu().iter().map(|&i| input.commands[i].0.as_str()).collect()
+    }
+
+    #[test]
+    fn a_slash_opens_the_command_menu_and_typing_narrows_it() {
+        let mut input = Input::new(vec![]).with_commands(COMMANDS);
+        assert!(!input.menu_visible());
+        keys(&mut input, "/");
+        assert_eq!(names(&input), vec!["/new", "/resume", "/rename", "/model", "/help"]);
+        keys(&mut input, "re");
+        assert_eq!(names(&input), vec!["/resume", "/rename"]);
+        keys(&mut input, "n");
+        assert_eq!(names(&input), vec!["/rename"]);
+        let mut inside = Input::new(vec![]).with_commands(COMMANDS);
+        keys(&mut inside, "/el"); // inside /model and /help
+        assert_eq!(names(&inside), vec!["/model", "/help"]);
+        keys(&mut inside, "p me");
+        assert!(!inside.menu_visible(), "a space ends the command's name");
+    }
+
+    #[test]
+    fn enter_in_the_menu_runs_the_marked_command() {
+        let mut input = Input::new(vec![]).with_commands(COMMANDS);
+        keys(&mut input, "/m");
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("/model".into()));
+        keys(&mut input, "/");
+        input.handle(Key::Down, Instant::now());
+        input.handle(Key::Down, Instant::now());
+        input.handle(Key::Up, Instant::now());
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("/resume".into()));
+        keys(&mut input, "/");
+        input.handle(Key::Up, Instant::now()); // from the first row up goes round to the last
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("/help".into()));
+    }
+
+    #[test]
+    fn a_command_that_needs_a_name_waits_for_it_after_enter() {
+        let mut input = Input::new(vec![]).with_commands(COMMANDS);
+        keys(&mut input, "/ren");
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Edit);
+        assert_eq!(input.text, "/rename ");
+        assert!(!input.menu_visible());
+        keys(&mut input, "Parser fix");
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("/rename Parser fix".into()));
+    }
+
+    #[test]
+    fn tab_completes_and_esc_closes_the_menu_until_the_next_key() {
+        let mut input = Input::new(vec![]).with_commands(COMMANDS);
+        keys(&mut input, "/he");
+        input.handle(Key::Tab, Instant::now());
+        assert_eq!((input.text.as_str(), input.at), ("/help", 5));
+        assert!(!input.menu_visible());
+        input.handle(Key::Backspace, Instant::now());
+        assert!(input.menu_visible());
+        input.handle(Key::Esc, Instant::now());
+        assert!(!input.menu_visible());
+        assert_eq!(input.handle(Key::Enter, Instant::now()), Outcome::Submit("/hel".into())); // as typed
+        input.handle(Key::Up, Instant::now());
+        assert_eq!(input.text, "/hel", "without the menu Up goes through the history");
+    }
+
+    #[test]
+    fn the_menu_replaces_the_footer_and_marks_the_row_enter_takes() {
+        let mut input = Input::new(vec![]).with_commands(COMMANDS);
+        keys(&mut input, "/");
+        input.handle(Key::Down, Instant::now());
+        let rows: Vec<String> =
+            input_frame(&input, 80, &footer(), Instant::now()).rows.iter().map(|r| plain(r)).collect();
+        assert_eq!(rows.len(), 3 + COMMANDS.len());
+        assert!(rows[3].starts_with("   /new      start a new session"), "{}", rows[3]);
+        assert!(rows[4].starts_with(" ❯ /resume   switch to an earlier session"), "{}", rows[4]);
+        assert!(!rows.iter().any(|r| r.contains("? for shortcuts")));
+    }
+
+    #[test]
+    fn a_long_menu_shows_eight_rows_and_where_the_mark_is() {
+        let many: Vec<(String, String)> = (0..12).map(|i| (format!("/c{i:02}"), String::new())).collect();
+        let mut input = Input::new(vec![]);
+        input.commands = many;
+        keys(&mut input, "/");
+        for _ in 0..10 {
+            input.handle(Key::Down, Instant::now());
+        }
+        let rows: Vec<String> =
+            input_frame(&input, 80, &footer(), Instant::now()).rows.iter().map(|r| plain(r)).collect();
+        assert_eq!(rows.len(), 3 + MENU_ROWS + 1);
+        assert!(rows.iter().any(|r| r.starts_with(" ❯ /c10")));
+        assert_eq!(rows.last().unwrap(), "   11 of 12 · ↑↓ for more");
     }
 
     #[test]
