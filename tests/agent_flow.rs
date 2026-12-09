@@ -515,3 +515,18 @@ fn a_start_on_malformed_metadata_keeps_the_transcript() {
     assert!(error.contains("meta.json"), "{error}");
     assert!(fake.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn model_list_and_sign_in_requests_send_the_user_agent() {
+    // Upstream #364: gateways such as Cloudflare refuse a request without a User-Agent of its own (HTTP 403, 1010).
+    use freehand::runtime::http;
+    let body = r#"{"data": [{"id": "m1"}]}"#.to_string();
+    let fake = serve(vec![Reply::Status(200, body.clone()), Reply::Status(200, body)]);
+    let wait = Duration::from_secs(10);
+    assert_eq!(http::get_json(&format!("{}/v1/models", fake.base), Some("key"), wait).unwrap()["data"][0]["id"], "m1");
+    http::post_form(&format!("{}/oauth/token", fake.base), &[("grant_type", "refresh_token")], wait).unwrap();
+    let agent = format!("freehand/{}", freehand::runtime::agent::VERSION);
+    let reqs = fake.requests.lock().unwrap().clone();
+    let seen: Vec<(&str, Option<&str>)> = reqs.iter().map(|r| (r.path.as_str(), r.header("user-agent"))).collect();
+    assert_eq!(seen, [("/v1/models", Some(agent.as_str())), ("/oauth/token", Some(agent.as_str()))]);
+}
