@@ -365,3 +365,116 @@ fn the_window_stops_before_opening_when_the_session_to_resume_is_unknown() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("No single session matches 'no-such-session'"), "{out:?}");
 }
+
+/// A Messages stream whose content blocks arrive whole; tool inputs stream as one JSON delta.
+fn anthropic_reply(blocks: &[Value], stop: &str) -> Reply {
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "m", "type": "message",
+        "role": "assistant", "model": "deepseek-v4-pro", "content": [], "usage": {"input_tokens": 10,
+        "output_tokens": 1}}})];
+    for (i, b) in blocks.iter().enumerate() {
+        if b["type"] == "tool_use" {
+            let mut start = b.clone();
+            start["input"] = json!({});
+            events.push(json!({"type": "content_block_start", "index": i, "content_block": start}));
+            events.push(json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta",
+                "partial_json": b["input"].to_string()}}));
+        } else {
+            events.push(json!({"type": "content_block_start", "index": i, "content_block": b}));
+        }
+        events.push(json!({"type": "content_block_stop", "index": i}));
+    }
+    events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 5}}));
+    events.push(json!({"type": "message_stop"}));
+    Reply::Sse(sse(&events))
+}
+
+fn bash_use(n: u32, command: &str) -> Value {
+    json!({"type": "tool_use", "id": format!("toolu_bash_{n}"), "name": "bash",
+        "input": {"command": command, "description": "Run"}})
+}
+
+/// The tool_use ids that an endpoint which does not join consecutive user messages finds without a tool_result in
+/// the message right after their assistant message: it answers such a request with HTTP 400.
+fn unpaired_calls(messages: &[Value]) -> Vec<String> {
+    let ids = |m: &Value, kind: &str, key: &str| -> Vec<String> {
+        m["content"]
+            .as_array()
+            .map(|c| c.iter().filter(|b| b["type"] == kind).map(|b| b[key].as_str().unwrap().to_string()).collect())
+            .unwrap_or_default()
+    };
+    let mut missing = vec![];
+    for (i, m) in messages.iter().enumerate() {
+        if m["role"] != "assistant" {
+            continue;
+        }
+        let after = messages.get(i + 1).filter(|n| n["role"] == "user").map(|n| ids(n, "tool_result", "tool_use_id"));
+        let after = after.unwrap_or_default();
+        missing.extend(ids(m, "tool_use", "id").into_iter().filter(|c| !after.contains(c)));
+    }
+    missing
+}
+
+fn result_ids(m: &Value) -> Vec<String> {
+    m["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter(|b| b["type"] == "tool_result")
+                .map(|b| b["tool_use_id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn anthropic_parallel_tool_results_go_out_in_one_message() {
+    // Upstream #298: one user message per result is fine for Anthropic, which joins them; a compatible endpoint
+    // (DeepSeek) answers 400 to every later request of the session.
+    let fake = serve(vec![
+        anthropic_reply(&[bash_use(1, "echo one"), bash_use(2, "echo two")], "tool_use"),
+        anthropic_reply(&[json!({"type": "text", "text": "both ran"})], "end_turn"),
+    ]);
+    let config = json!({"model": "deepseek-v4-pro", "provider": "anthropic", "api_base": fake.base,
+        "status_line": false});
+    let (_tmp, root) = session(&fake, config, "t");
+    let mut a = agent(&root);
+    assert_eq!(a.run().unwrap(), 0);
+    assert_eq!(a.meta["finish_summary"], "both ran");
+    let reqs = fake.requests.lock().unwrap().clone();
+    let sent = reqs[1].body["messages"].as_array().unwrap().clone();
+    assert_eq!(unpaired_calls(&sent), Vec::<String>::new());
+    let at = sent.iter().position(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(result_ids(&sent[at + 1]), ["toolu_bash_1", "toolu_bash_2"]);
+    // The transcript keeps its shape: one message per result.
+    let kept: Vec<Vec<String>> = transcript(&root).iter().map(result_ids).filter(|r| !r.is_empty()).collect();
+    assert_eq!(kept, [["toolu_bash_1"], ["toolu_bash_2"]]);
+}
+
+#[test]
+fn anthropic_result_added_after_a_crash_joins_the_ones_already_there() {
+    // The process stopped between two parallel calls: the repaired result must not sit in a message of its own.
+    let fake = serve(vec![anthropic_reply(&[json!({"type": "text", "text": "resumed"})], "end_turn")]);
+    let config = json!({"model": "deepseek-v4-pro", "provider": "anthropic", "api_base": fake.base,
+        "status_line": false});
+    let (_tmp, root) = session(&fake, config, "t");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.items = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "t"}]}),
+        json!({"role": "assistant", "content": [bash_use(1, "a"), bash_use(2, "b")]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "a"}]}),
+    ];
+    a.save_transcript(true).unwrap();
+    a.save_meta();
+    let mut a = agent(&root);
+    assert_eq!(a.run().unwrap(), 0);
+    assert_eq!(a.meta["finish_summary"], "resumed");
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    let sent = reqs[0].body["messages"].as_array().unwrap().clone();
+    assert_eq!(unpaired_calls(&sent), Vec::<String>::new());
+    let at = sent.iter().position(|m| m["role"] == "assistant").unwrap();
+    let mut ids = result_ids(&sent[at + 1]);
+    ids.sort();
+    assert_eq!(ids, ["toolu_bash_1", "toolu_bash_2"]);
+}

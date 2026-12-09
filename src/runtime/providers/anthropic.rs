@@ -173,6 +173,29 @@ impl Anthropic {
         out
     }
 
+    /// Consecutive user messages made only of tool results go out as one; the transcript keeps one per result.
+    /// Anthropic's API joins them itself. An Anthropic-compatible endpoint that does not finds the later results of
+    /// parallel calls missing from the message after the calls and refuses every request of the session.
+    pub fn joined_results(messages: Vec<Value>) -> Vec<Value> {
+        let results = |m: &Value| {
+            role(m) == "user"
+                && matches!(m.get("content"), Some(Value::Array(c))
+                    if !c.is_empty() && c.iter().all(|b| b.is_object() && ty(b) == "tool_result"))
+        };
+        let mut out: Vec<Value> = vec![];
+        for m in messages {
+            match out.last_mut() {
+                Some(last) if results(&m) && results(last) => {
+                    let mut joined = last["content"].as_array().cloned().unwrap_or_default();
+                    joined.extend(m["content"].as_array().cloned().unwrap_or_default());
+                    last["content"] = Value::Array(joined);
+                }
+                _ => out.push(m),
+            }
+        }
+        out
+    }
+
     pub fn tools(specs: &[Value]) -> Vec<Value> {
         // Tool inputs stream as generated; they are validated before running.
         specs
@@ -279,7 +302,8 @@ impl Anthropic {
             MAX_TOKENS
         });
         let workdir = cfg.get("workdir").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("/app");
-        let messages = Anthropic::materialize_images(&Anthropic::sendable(req.items), workdir);
+        let messages =
+            Anthropic::materialize_images(&Anthropic::joined_results(Anthropic::sendable(req.items)), workdir);
         let system = takes_system(model);
         // A system message must precede an assistant message or end the list; one that does not, and every one on a
         // model that takes none, goes as user text on the wire. The transcript keeps it as it is.
@@ -495,7 +519,9 @@ impl Provider for Anthropic {
         items.push(self.note(text));
     }
 
-    /// Missing results go in a user message right after their assistant message.
+    /// Missing results go in a user message right after their assistant message. On the wire it is joined with the
+    /// results that follow (`joined_results`), and the API merges it with a user message after it, so the
+    /// tool_result blocks come first, as they must.
     fn pair_calls(&self, items: &mut Vec<Value>, text: &str) -> usize {
         let missing: std::collections::HashSet<String> = self.open_calls(items).into_iter().collect();
         let mut added = 0;
@@ -770,6 +796,43 @@ mod tests {
             s,
             vec![json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "x", "signature": "s"}]})]
         );
+    }
+
+    #[test]
+    fn joins_only_messages_made_of_tool_results() {
+        let result = |n: u32| json!({"type": "tool_result", "tool_use_id": format!("toolu_bash_{n}"), "content": n});
+        let text = |t: &str| json!({"type": "text", "text": t});
+        let calls: Vec<Value> = (1..=3)
+            .map(|n| json!({"type": "tool_use", "id": format!("toolu_bash_{n}"), "name": "bash", "input": {}}))
+            .collect();
+        let items = vec![
+            json!({"role": "user", "content": [text("task")]}),
+            json!({"role": "user", "content": [text("more")]}),
+            json!({"role": "assistant", "content": calls}),
+            json!({"role": "user", "content": [result(1)]}),
+            json!({"role": "user", "content": [result(2)]}),
+            json!({"role": "user", "content": [result(3), text("a note the model wrote next to its result")]}),
+            json!({"role": "user", "content": [text("status")]}),
+        ];
+        let before = items.clone();
+        let cfg: Map<String, Value> =
+            serde_json::from_value(json!({"model": "claude-opus-5-5", "workdir": "/tmp"})).unwrap();
+        let (mut ends, mut nso) = (vec![], false);
+        let req = Request {
+            cfg: &cfg,
+            prompt: "p",
+            items: &items,
+            tools: &[],
+            session_id: "s",
+            request_ends: &mut ends,
+            no_stream_options: &mut nso,
+        };
+        let sent = Anthropic::params(&req)["messages"].as_array().unwrap().clone();
+        let sizes: Vec<usize> = sent.iter().map(|m| m["content"].as_array().unwrap().len()).collect();
+        assert_eq!(sizes, [1, 1, 3, 2, 2, 1]);
+        assert_eq!(sent[3]["content"], json!([result(1), result(2)]));
+        assert_eq!(sent[4], items[5]);
+        assert_eq!(items, before, "the transcript is not rewritten");
     }
 
     #[test]
