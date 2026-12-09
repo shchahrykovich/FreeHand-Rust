@@ -4,7 +4,7 @@ A Rust port of [Freehand](https://github.com/microsoft/FreeHand), an agent harne
 model. The model gets a short system prompt, one `bash` tool, and control over its own context: it can read and edit
 its own transcript (`transcript.json`) between turns.
 
-This port is one program and needs no Python. It follows the Python version 0.1.3 and uses the same files, so the
+This port is one program and needs no Python. It follows the Python version 0.1.4 and uses the same files, so the
 Python and the Rust program can open each other's sessions. [PORTING.md](PORTING.md) lists what is ported and what is
 not.
 

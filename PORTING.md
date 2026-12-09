@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `67dfee3a8c7e3b4bb0359d8b9a77fc909db0c3e9` (2026-12-07, version 0.1.3) |
+| Ported from commit | `114545c3dfeaaa4c89a002c44178c88658ffd7d1` (2026-12-08, version 0.1.4) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 67dfee3..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 67dfee3 Upstream -- src/freehand/runtime`
+2. `git log --oneline 114545c..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 114545c Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -101,6 +101,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | --- | --- | --- |
 | The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, Esc to stop, search, rewind | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` draws only the input and its footer, and only between turns |
 | `@file` completion and image paths in a typed message | `inputs.py` | images still work when the model adds them to its transcript |
+| Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | |
@@ -122,5 +123,5 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
    It prints the same status line after each turn.
 2. A reply that a service sends whole (without text deltas) is printed once at the end of the turn
    (`Renderer::finish_reply`).
-3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.3-r1 (Rust)`
-   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.1.3"`, as in Python.
+3. The Rust program reports its own release in its banner and `--version`, for example `Freehand 0.1.4-r1 (Rust)`
+   (see [AGENTS.md](AGENTS.md)). `meta.json` keeps `"version": "0.1.4"`, as in Python.
