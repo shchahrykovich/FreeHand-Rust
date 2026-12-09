@@ -478,3 +478,40 @@ fn anthropic_result_added_after_a_crash_joins_the_ones_already_there() {
     ids.sort();
     assert_eq!(ids, ["toolu_bash_1", "toolu_bash_2"]);
 }
+
+/// A session whose files say it ran before: four turns, one message.
+fn session_with_history(fake: &Fake) -> (tempfile::TempDir, PathBuf, String, String) {
+    let (tmp, root) = session(fake, json!({"model": "gpt-6.1-sol"}), "t");
+    std::fs::create_dir_all(root.join(".state")).unwrap();
+    let transcript = r#"{"items": [{"role": "user", "content": "keep me"}]}"#.to_string();
+    let meta = r#"{"turn": 4, "session_id": "keep-this"}"#.to_string();
+    std::fs::write(root.join("transcript.json"), &transcript).unwrap();
+    std::fs::write(root.join(".state/meta.json"), &meta).unwrap();
+    (tmp, root, transcript, meta)
+}
+
+#[test]
+fn a_second_process_leaves_a_busy_session_untouched() {
+    // Upstream #287: the crash handler wrote the empty state of a process that never loaded the session.
+    let fake = serve(vec![]);
+    let (_tmp, root, transcript, meta) = session_with_history(&fake);
+    let lock = freehand::util::FileLock::try_exclusive(&root.join(".state/session.lock")).unwrap().unwrap();
+    assert_eq!(freehand::runtime::agent::run_session(&root, false), 2);
+    drop(lock);
+    assert_eq!(std::fs::read_to_string(root.join("transcript.json")).unwrap(), transcript);
+    assert_eq!(std::fs::read_to_string(root.join(".state/meta.json")).unwrap(), meta);
+    assert!(!root.join(".state/last_error.txt").exists());
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_start_on_malformed_metadata_keeps_the_transcript() {
+    let fake = serve(vec![]);
+    let (_tmp, root, transcript, _) = session_with_history(&fake);
+    std::fs::write(root.join(".state/meta.json"), "{not json").unwrap();
+    assert_eq!(freehand::runtime::agent::run_session(&root, false), 1);
+    assert_eq!(std::fs::read_to_string(root.join("transcript.json")).unwrap(), transcript);
+    let error = std::fs::read_to_string(root.join(".state/last_error.txt")).unwrap();
+    assert!(error.contains("meta.json"), "{error}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}

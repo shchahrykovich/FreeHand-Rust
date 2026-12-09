@@ -527,6 +527,8 @@ pub struct Agent {
     pub context_est: Option<i64>,
     /// Harness notes queued for the next turn.
     pub notes: Vec<String>,
+    /// `start()` has read the session's transcript and metadata: only then is there state of this session to save.
+    pub state_loaded: bool,
     pub meta: Map<String, Value>,
     pub shared: Arc<Shared>,
     pub trace: Trace,
@@ -670,6 +672,7 @@ impl Agent {
             edited_pending: false,
             context_est: None,
             notes: vec![],
+            state_loaded: false,
             meta,
             shared: Arc::new(Shared::default()),
             trace: Trace::new(&trace_dir(root)),
@@ -1004,7 +1007,9 @@ each got an error result. Re-run them if still needed."
             Ok(raw) if sha_hex(&raw) == theirs => {}
             _ => return false,
         }
-        self.load_state();
+        if self.load_state().is_err() {
+            return false;
+        }
         self.context_est = None;
         true
     }
@@ -1015,11 +1020,16 @@ each got an error result. Re-run them if still needed."
         let _ = util::write_json(&self.state_dir.join("meta.json"), &Value::Object(self.meta.clone()));
     }
 
-    /// Resume after a restart. Returns true when a previous state existed.
-    pub fn load_state(&mut self) -> bool {
-        let meta = match util::read_json(&self.state_dir.join("meta.json")) {
+    /// Resume after a restart. Returns true when a previous state existed. Metadata that cannot be read, or a broken
+    /// transcript without a good copy, is an error: starting afresh would write over the session.
+    pub fn load_state(&mut self) -> Result<bool, String> {
+        let path = self.state_dir.join("meta.json");
+        let meta = match util::read_json(&path) {
             Ok(Value::Object(m)) if !m.is_empty() => m,
-            _ => return false,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot read {}: {e}", path.display()));
+            }
+            _ => return Ok(false),
         };
         self.meta.extend(meta);
         self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
@@ -1034,15 +1044,19 @@ each got an error result. Re-run them if still needed."
                     self.transcript_sha = sha_hex(&raw);
                 }
                 None => {
-                    let good = util::read_json(&self.state_dir.join("transcript.last_good.json")).ok();
-                    self.items =
-                        good.and_then(|g| g.get("items").and_then(Value::as_array).cloned()).unwrap_or_default();
+                    let path = self.state_dir.join("transcript.last_good.json");
+                    let good = util::read_json(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                    self.items = good
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .ok_or_else(|| format!("transcript.json and {} hold no transcript", path.display()))?;
                     self.transcript_sha = String::new();
                 }
             }
             self.saved_len = self.items.len();
         }
-        true
+        Ok(true)
     }
 
     // ---- model ------------------------------------------------------------------------------------------------- //
@@ -1955,7 +1969,8 @@ because waiting does not start a server"),
 
     /// Load state, config and prompt. Returns whether an earlier run of this session was resumed.
     pub fn start(&mut self) -> Result<bool, String> {
-        let resumed = self.load_state();
+        let resumed = self.load_state()?;
+        self.state_loaded = true;
         self.load_config();
         let name = self.cfg.get("provider").and_then(Value::as_str).map(str::to_string);
         self.provider = providers::get(name.as_deref())?;
@@ -2376,37 +2391,49 @@ pub fn fmt_g(x: f64) -> String {
 /// The runtime as a program on its own (container mode): run $FREEHAND_SESSION's task, record a crash.
 pub fn container_main() -> i32 {
     let root = PathBuf::from(std::env::var("FREEHAND_SESSION").unwrap_or_else(|_| "/freehand".into()));
-    let mut agent = match Agent::new(&root) {
+    run_session(&root, true)
+}
+
+/// Run the session in `root` to its end and record a crash; the exit code of `freehand run`.
+pub fn run_session(root: &Path, log_to_stderr: bool) -> i32 {
+    let mut agent = match Agent::new(root) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("cannot use {}: {e}", root.display());
             return 2;
         }
     };
+    agent.log_to_stderr = log_to_stderr;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.run()));
-    match result {
-        Ok(Ok(rc)) => rc,
-        Ok(Err(e)) => {
-            agent.log(&format!("stopped: {e}"));
-            1
+    let msg = match result {
+        Ok(Ok(rc)) => return rc,
+        Ok(Err(TurnError::SessionBusy(e))) => {
+            // Another process owns the session. Its files are current; this process loaded nothing to save.
+            agent.log(&format!("not started: {e}"));
+            return 2;
         }
-        Err(panic) => {
-            let msg = panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default();
-            agent.log(&format!("crash:\n{msg}"));
-            agent.meta.insert("status".into(), json!("error"));
-            let n = ival(&agent.meta, "crashes") + 1;
-            agent.meta.insert("crashes".into(), json!(n));
-            agent.meta.insert("finish_summary".into(), json!("harness process crashed; see .state/last_error.txt"));
-            let _ = agent.save_transcript(false);
-            agent.save_meta();
-            let _ = std::fs::write(agent.state_dir.join("last_error.txt"), msg);
-            1
+        Ok(Err(TurnError::Cancelled)) => {
+            agent.log("stopped: cancelled");
+            return 1;
         }
+        Ok(Err(TurnError::Io(e))) => e,
+        Err(panic) => panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default(),
+    };
+    agent.log(&format!("crash:\n{msg}"));
+    agent.meta.insert("status".into(), json!("error"));
+    let n = ival(&agent.meta, "crashes") + 1;
+    agent.meta.insert("crashes".into(), json!(n));
+    agent.meta.insert("finish_summary".into(), json!("harness process crashed; see .state/last_error.txt"));
+    if agent.state_loaded {
+        let _ = agent.save_transcript(false);
+        agent.save_meta();
     }
+    let _ = std::fs::write(agent.state_dir.join("last_error.txt"), msg);
+    1
 }
 
 #[cfg(test)]
