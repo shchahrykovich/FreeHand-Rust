@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 /// The upstream (Python) version this port follows. It goes where Python writes its version: `meta.json`, the
 /// User-Agent, the JSON events.
-pub const VERSION: &str = "0.1.3";
+pub const VERSION: &str = "0.1.4";
 /// The release of this port: `VERSION`, or `VERSION-r<N>` for a later release on the same upstream version.
 pub const RUST_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RETRY_DELAY_S: f64 = 0.2;
