@@ -40,6 +40,7 @@ pub const USER_SETTINGS: &[&str] = &[
     "compaction",
     "progress_updates",
     "next_question",
+    "send_reasoning",
     "context_window",
     "max_output_tokens",
     "model_options",
@@ -1610,6 +1611,14 @@ mod tests {
         assert_eq!(gateway_route("gw-claude-opus-5-5", &gw)["provider"], ANTHROPIC);
         assert_eq!(gateway_route("gemini-4-neon", &gw)["provider"], CHAT);
         assert_eq!(gateway_route("gpt-6", &gw)["provider"], RESPONSES);
+    }
+
+    #[test]
+    fn the_send_reasoning_setting_reaches_new_sessions() {
+        with_home(|_| {
+            save_setting("send_reasoning", json!(true)).unwrap();
+            assert_eq!(new_config(Path::new("/tmp/project"), true, &Map::new())["send_reasoning"], true);
+        });
     }
 
     #[test]
