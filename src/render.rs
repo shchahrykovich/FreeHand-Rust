@@ -6,12 +6,36 @@
 
 use crate::pyjson;
 use crate::runtime::agent::Agent;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::io::Write;
+use std::sync::OnceLock;
 
 /// The schema of the events `-p --json` prints; raised when an event changes its meaning or loses a field.
 pub const JSON_SCHEMA: i64 = 1;
 const OUTPUT_LINES: usize = 6;
+
+/// Text from the model or a command with terminal control sequences removed: written raw, they act on the terminal
+/// (clear the screen, move the cursor, set the clipboard) instead of being read. Newlines and tabs stay.
+pub fn clean(text: &str) -> String {
+    static ESCAPES: OnceLock<Regex> = OnceLock::new();
+    let re = ESCAPES.get_or_init(|| {
+        Regex::new(concat!(
+            r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]",
+            r"|[\x00-\x08\x0b-\x1f\x7f]"
+        ))
+        .unwrap()
+    });
+    re.replace_all(text, "").into_owned()
+}
+
+/// Where a control sequence starts that the end of *text* cuts off: the next delta may bring the rest of it. An
+/// operating system command is waited for within its line only, so that one without an end cannot hold back a reply.
+fn cut_sequence(text: &str) -> usize {
+    static OPEN: OnceLock<Regex> = OnceLock::new();
+    let re = OPEN.get_or_init(|| Regex::new(r"\x1b(?:\[[0-9;?<>=]*[ -/]*|\][^\x07\x1b\n]*\x1b?|[()])?$").unwrap());
+    re.find(text).map(|m| m.start()).unwrap_or(text.len())
+}
 
 pub fn kfmt(n: f64) -> String {
     if n >= 1e6 {
@@ -202,6 +226,8 @@ pub struct Renderer {
     in_reply: bool,
     /// The last model call streamed reply text.
     streamed: bool,
+    /// The end of the reply so far, when it may be the start of a control sequence.
+    held: String,
     summary: String,
 }
 
@@ -214,6 +240,7 @@ impl Renderer {
             open: false,
             in_reply: false,
             streamed: false,
+            held: String::new(),
             summary: String::new(),
         }
     }
@@ -235,6 +262,11 @@ impl Renderer {
     }
 
     pub fn close_line(&mut self) {
+        let held = clean(&std::mem::take(&mut self.held));
+        if !held.is_empty() {
+            let _ = write!(self.out, "{held}");
+            self.open = true;
+        }
         if self.open {
             let _ = writeln!(self.out);
             self.open = false;
@@ -243,7 +275,7 @@ impl Renderer {
 
     pub fn line(&mut self, code: &str, text: &str) {
         self.close_line();
-        let t = self.paint(code, text);
+        let t = self.paint(code, &clean(text));
         let _ = writeln!(self.out, "{t}");
         let _ = self.out.flush();
     }
@@ -287,7 +319,7 @@ impl Renderer {
     pub fn finish_reply(&mut self, text: &str) {
         if !self.streamed && !text.trim().is_empty() {
             self.close_line();
-            let _ = writeln!(self.out, "{}", text.trim_end());
+            let _ = writeln!(self.out, "{}", clean(text.trim_end()));
             let _ = self.out.flush();
         }
     }
@@ -307,10 +339,13 @@ impl Renderer {
                             self.in_reply = true;
                         }
                         self.streamed = self.streamed || !delta.is_empty();
-                        let _ = write!(self.out, "{delta}");
+                        let mut text = std::mem::take(&mut self.held) + delta;
+                        self.held = text.split_off(cut_sequence(&text));
+                        let text = clean(&text);
+                        let _ = write!(self.out, "{text}");
                         let _ = self.out.flush();
-                        if !delta.is_empty() {
-                            self.open = !delta.ends_with('\n');
+                        if !text.is_empty() {
+                            self.open = !text.ends_with('\n');
                         }
                     }
                     "response.reasoning_summary_text.delta" => self.summary.push_str(delta),
@@ -346,7 +381,7 @@ impl Renderer {
                 };
                 let n = body.len();
                 for l in body.iter().take(OUTPUT_LINES) {
-                    let t = format!("   │ {}", l.chars().take(200).collect::<String>());
+                    let t = format!("   │ {}", clean(l).chars().take(200).collect::<String>());
                     self.dim(&t);
                 }
                 if n > OUTPUT_LINES {
@@ -473,6 +508,41 @@ mod tests {
         r.finish_reply("Streamed");
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert_eq!(text, "Fertig\nStreamed\n");
+    }
+
+    #[test]
+    fn clean_keeps_text_newlines_and_tabs_but_no_terminal_sequences() {
+        let text = "a\x1b[2Jb\x1b]52;c;cGFzdGVk\x1b\\c\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\";
+        assert_eq!(clean(text), "abclink");
+        assert_eq!(clean("one\ntwo\tthree"), "one\ntwo\tthree");
+        assert_eq!(clean("\x1b]52;c;never ended"), "]52;c;never ended");
+    }
+
+    #[test]
+    fn escapes_in_a_reply_and_a_command_are_shown_as_text() {
+        let buf = Buf::default();
+        let mut r = Renderer::new(Box::new(buf.clone()), false);
+        r.thinking = "full".into();
+        let delta =
+            |r: &mut Renderer, kind: &str, t: &str| r.observe("stream", &json!({"event": kind, "data": {"delta": t}}));
+        delta(&mut r, "response.reasoning_summary_text.delta", "**Pl\x1b[2Jan**\nlook\x1b[H here");
+        // a sequence that arrives in parts is left out whole
+        for t in ["A \x1b", "[2", "Jreply \x1b]8;;https://evil.example\x1b", "\\link\x1b]52;c;cGFz", "dGVk\x07.\n"] {
+            delta(&mut r, "response.output_text.delta", t);
+        }
+        // one that never ends is text: nothing of the reply is lost
+        delta(&mut r, "response.output_text.delta", "end \x1b]52;open");
+        r.observe("stream", &json!({"event": "response.completed", "data": {}}));
+        let args = json!({"command": "echo \x1b[2Jhi", "description": "Say\x1b[2J hi"});
+        r.observe("tool_start", &json!({"name": "bash", "args": args}));
+        r.observe("tool_end", &json!({"name": "bash", "result": "\x1b[31mhi\x1b[0m\n[exit 0, 0.0s]"}));
+        r.observe("model_call", &json!({"turn": 2}));
+        r.finish_reply("Do\x1b[2Jne");
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+        assert!(text.contains("A reply link.\nend ]52;open\n"), "{text:?}");
+        assert!(text.contains(" ◇ Plan\n   │ look here\n"), "{text:?}");
+        assert!(text.contains(" ● Say hi\n   $ echo hi\n   │ hi\n   └ [exit 0, 0.0s]\nDone\n"), "{text:?}");
     }
 
     #[test]

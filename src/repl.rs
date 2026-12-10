@@ -61,6 +61,7 @@ fn session_row(s: &session::Info) -> String {
     let cost = s.meta.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
     let cost = if cost >= 0.01 { format!(" · ${cost:.2}") } else { String::new() };
     let title = if s.title.is_empty() { "(no title)" } else { &s.title };
+    let title = render::clean(title);
     format!("{title}  ({}, {} call{}{cost})", s.id(), s.turns, if s.turns != 1 { "s" } else { "" })
 }
 
