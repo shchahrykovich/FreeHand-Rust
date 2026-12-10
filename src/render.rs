@@ -17,12 +17,14 @@ const OUTPUT_LINES: usize = 6;
 
 /// Text from the model or a command with terminal control sequences removed: written raw, they act on the terminal
 /// (clear the screen, move the cursor, set the clipboard) instead of being read. Newlines and tabs stay.
+/// Unlike the Python `clean`, it also removes the 8-bit controls (U+0080 to U+009F), which some terminals act on.
 pub fn clean(text: &str) -> String {
     static ESCAPES: OnceLock<Regex> = OnceLock::new();
     let re = ESCAPES.get_or_init(|| {
         Regex::new(concat!(
-            r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]",
-            r"|[\x00-\x08\x0b-\x1f\x7f]"
+            r"(?:\x1b\[|\x{9b})[0-9;?<>=]*[ -/]*[@-~]",
+            r"|(?:\x1b\]|\x{9d})[^\x07\x1b\x{9c}]*(?:\x07|\x1b\\|\x{9c})",
+            r"|\x1b[()][A-Z0-9]|[\x00-\x08\x0b-\x1f\x7f-\x{9f}]"
         ))
         .unwrap()
     });
@@ -33,7 +35,13 @@ pub fn clean(text: &str) -> String {
 /// operating system command is waited for within its line only, so that one without an end cannot hold back a reply.
 fn cut_sequence(text: &str) -> usize {
     static OPEN: OnceLock<Regex> = OnceLock::new();
-    let re = OPEN.get_or_init(|| Regex::new(r"\x1b(?:\[[0-9;?<>=]*[ -/]*|\][^\x07\x1b\n]*\x1b?|[()])?$").unwrap());
+    let re = OPEN.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?:(?:\x1b\[|\x{9b})[0-9;?<>=]*[ -/]*",
+            r"|(?:\x1b\]|\x{9d})[^\x07\x1b\x{9c}\n]*\x1b?|\x1b[()]?)$"
+        ))
+        .unwrap()
+    });
     re.find(text).map(|m| m.start()).unwrap_or(text.len())
 }
 
@@ -530,6 +538,9 @@ mod tests {
         assert_eq!(clean(text), "abclink");
         assert_eq!(clean("one\ntwo\tthree"), "one\ntwo\tthree");
         assert_eq!(clean("\x1b]52;c;never ended"), "]52;c;never ended");
+        // the same sequences with the one-character (8-bit) forms of ESC [, ESC ] and ESC \
+        assert_eq!(clean("a\u{9b}2Jb\u{9d}52;c;cGFzdGVk\u{9c}c\u{9d}0;title\x07d\u{85}"), "abcd");
+        assert_eq!(clean("é à 標題 \u{a0}"), "é à 標題 \u{a0}");
     }
 
     #[test]
@@ -541,7 +552,14 @@ mod tests {
             |r: &mut Renderer, kind: &str, t: &str| r.observe("stream", &json!({"event": kind, "data": {"delta": t}}));
         delta(&mut r, "response.reasoning_summary_text.delta", "**Pl\x1b[2Jan**\nlook\x1b[H here");
         // a sequence that arrives in parts is left out whole
-        for t in ["A \x1b", "[2", "Jreply \x1b]8;;https://evil.example\x1b", "\\link\x1b]52;c;cGFz", "dGVk\x07.\n"] {
+        for t in [
+            "A \x1b",
+            "[2",
+            "J\u{9b}",
+            "2Jreply \x1b]8;;https://evil.example\x1b",
+            "\\link\x1b]52;c;cGFz",
+            "dGVk\x07.\n",
+        ] {
             delta(&mut r, "response.output_text.delta", t);
         }
         // one that never ends is text: nothing of the reply is lost
@@ -553,7 +571,7 @@ mod tests {
         r.observe("model_call", &json!({"turn": 2}));
         r.finish_reply("Do\x1b[2Jne");
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+        assert!(!text.contains('\x1b') && !text.contains(['\x07', '\u{9b}']), "{text:?}");
         assert!(text.contains("A reply link.\nend ]52;open\n"), "{text:?}");
         assert!(text.contains(" ◇ Plan\n   │ look here\n"), "{text:?}");
         assert!(text.contains(" ● Say hi\n   $ echo hi\n   │ hi\n   └ [exit 0, 0.0s]\nDone\n"), "{text:?}");
