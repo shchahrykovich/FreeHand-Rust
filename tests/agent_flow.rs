@@ -530,3 +530,78 @@ fn model_list_and_sign_in_requests_send_the_user_agent() {
     let seen: Vec<(&str, Option<&str>)> = reqs.iter().map(|r| (r.path.as_str(), r.header("user-agent"))).collect();
     assert_eq!(seen, [("/v1/models", Some(agent.as_str())), ("/oauth/token", Some(agent.as_str()))]);
 }
+
+/// An agent whose transcript holds four long exchanges, so that there is an older part to summarize.
+fn long_conversation(fake: &Fake, compaction: Value) -> (tempfile::TempDir, PathBuf, Agent) {
+    let config = json!({"model": "gpt-6.1-sol", "max_turns": null, "compaction": compaction});
+    let (tmp, root) = session(fake, config, "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    for i in 0..4 {
+        a.items.push(json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": format!("question {i} {}", "x".repeat(4000))}]}));
+        a.items.push(json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": format!("answer {i} {}", "y".repeat(4000))}]}));
+    }
+    (tmp, root, a)
+}
+
+fn first_text(a: &Agent) -> &str {
+    a.items[0]["content"][0]["text"].as_str().unwrap()
+}
+
+const SUMMARIZED: &str = "The conversation history before this point was compacted into the following summary:";
+
+#[test]
+fn with_summaries_off_a_fallback_waits_for_the_window_edge() {
+    let fake = serve(vec![responses_text("checkpoint")]);
+    // a start point chosen for opted-in compaction does not apply to the fallback
+    let opts = json!({"enabled": false, "threshold_tokens": 1000, "reserve_tokens": 1000, "keep_recent_tokens": 1500});
+    let (_tmp, root, mut a) = long_conversation(&fake, opts);
+    let before = a.context_tokens();
+    a.cfg.insert("context_window".into(), json!(before + 1000));
+    assert!(!a.compact_context(false).unwrap());
+    assert_eq!(fake.requests.lock().unwrap().len(), 0);
+    a.cfg.insert("context_window".into(), json!(before + 999));
+    assert!(a.compact_context(false).unwrap());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert!(first_text(&a).starts_with(SUMMARIZED));
+    let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+    let event: Value =
+        journal.lines().map(|l| serde_json::from_str(l).unwrap()).rfind(|e: &Value| e["kind"] == "compaction").unwrap();
+    assert_eq!((&event["reason"], &event["fallback"]), (&json!("fallback"), &json!(true)));
+    let keys: Vec<&String> = event.as_object().unwrap().keys().rev().take(3).collect();
+    assert_eq!(keys, ["fallback", "reason", "archive"], "the key order of the Python journal");
+}
+
+#[test]
+fn the_fallback_needs_a_known_window_before_the_overflow() {
+    let fake = serve(vec![]);
+    let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "threshold_tokens": 1000}));
+    a.cfg.remove("context_window");
+    assert!(!a.compact_context(false).unwrap());
+    assert_eq!(fake.requests.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn the_fallback_summarizes_once_on_overflow_then_retries() {
+    let too_long = || Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into());
+    let fake = serve(vec![too_long(), responses_text("checkpoint"), responses_text("finished")]);
+    let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
+    assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "finished".to_string()));
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    assert!(first_text(&a).starts_with(SUMMARIZED));
+
+    // still too long after the summary: the turn ends, without a second summary
+    let fake = serve(vec![too_long(), responses_text("checkpoint"), too_long()]);
+    let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
+    assert_eq!(a.run_turn(true).unwrap().0, "context_full");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+
+    // nothing older to summarize
+    let fake = serve(vec![too_long()]);
+    let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false}));
+    a.items.truncate(1);
+    assert_eq!(a.run_turn(true).unwrap().0, "context_full");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}

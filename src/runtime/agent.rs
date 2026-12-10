@@ -440,6 +440,7 @@ impl From<std::io::Error> for TurnError {
     }
 }
 
+#[derive(Debug)]
 pub struct Cancelled;
 
 impl From<Cancelled> for TurnError {
@@ -1619,13 +1620,17 @@ because waiting does not start a server"),
         compaction::context_tokens(&self.meta, &self.items, &self.prompt, &self.tools(), self.request_fingerprint())
     }
 
-    /// Replace the older history with a summary (opt-in). Returns whether the transcript was compacted.
+    /// Replace the older history with a summary: opt-in, and a last resort while it is off. Returns whether the
+    /// transcript was compacted.
     pub fn compact_context(&mut self, force: bool) -> Result<bool, Cancelled> {
-        let opts = compaction::settings(&self.cfg);
-        if !truthy(opts.get("enabled")) {
-            return Ok(false);
-        }
+        let mut opts = compaction::settings(&self.cfg);
+        let enabled = truthy(opts.get("enabled"));
         let before = self.context_tokens();
+        if !enabled {
+            // Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
+            // model that keeps its own context short never gets there. The person's start point is for opting in.
+            opts.insert("threshold_tokens".into(), Value::Null);
+        }
         let limit = compaction::threshold(&self.cfg, &opts);
         if !force && limit.map(|l| before <= l).unwrap_or(true) {
             return Ok(false);
@@ -1637,7 +1642,11 @@ because waiting does not start a server"),
         let original_cfg = self.cfg.clone();
         let (last_context, context_est) = (self.meta.get("last_context_tokens").cloned(), self.context_est);
         let original_sha = self.transcript_sha.clone();
-        let reason = if force { "overflow" } else { "threshold" };
+        let reason = match (force, enabled) {
+            (true, _) => "overflow",
+            (false, true) => "threshold",
+            (false, false) => "fallback",
+        };
         self.observe("compaction_start", json!({"tokens_before": before, "reason": reason}));
         let mut tasks = vec![(prepared.history.clone(), prepared.previous.clone(), false)];
         if !prepared.prefix.is_empty() {
@@ -1779,7 +1788,7 @@ because waiting does not start a server"),
             "compaction",
             json!({"tokens_before": before, "estimated_tokens_after": self.context_est,
             "old_items": original.len(), "new_items": new_items, "archive": archive.to_string_lossy(),
-                "reason": reason}),
+                "reason": reason, "fallback": !enabled}),
         );
         Ok(true)
     }
@@ -2167,7 +2176,7 @@ because waiting does not start a server"),
                     if exc.status == 400 && regex(&EFFORT, r"(?i)\beffort\b|\breasoning_effort\b").is_match(&exc.body) {
                         return Ok(("error".into(), self.failure_text(&exc)));
                     }
-                    if compaction::enabled(&self.cfg) && exc.overflow() {
+                    if exc.overflow() {
                         if !overflow_compacted && self.compact_context(true)? {
                             overflow_compacted = true;
                             continue;

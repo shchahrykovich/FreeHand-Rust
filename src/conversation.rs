@@ -5,7 +5,7 @@
 //! removed from its own context. A running turn is added event by event from the agent's observer. Nothing here
 //! draws: the window (src/gui) shows a `Conversation`, and the tests check it without a window.
 
-use crate::render::{edit_note, kfmt, viewed_note};
+use crate::render::{compaction_note, edit_note, viewed_note};
 use crate::session;
 use crate::util::truthy;
 use serde_json::Value;
@@ -190,11 +190,7 @@ impl Conversation {
                     c.work(turn_start.take().unwrap_or(ts)).steps.push(Step::Event { text, warn: false });
                 }
                 "compaction" => {
-                    let text = format!(
-                        "The context was compacted: {} → ≈{} tokens",
-                        kfmt(ev.get("tokens_before").and_then(Value::as_f64).unwrap_or(0.0)),
-                        kfmt(ev.get("estimated_tokens_after").and_then(Value::as_f64).unwrap_or(0.0))
-                    );
+                    let text = compaction_note(&ev);
                     c.work(turn_start.take().unwrap_or(ts)).steps.push(Step::Event { text, warn: false });
                 }
                 "interrupt" => {
@@ -351,11 +347,7 @@ impl Conversation {
                 self.work(now).steps.push(Step::Event { text: "Compacting the context…".into(), warn: false })
             }
             "compaction" => {
-                let text = format!(
-                    "The context was compacted: {} → ≈{} tokens",
-                    kfmt(data.get("tokens_before").and_then(Value::as_f64).unwrap_or(0.0)),
-                    kfmt(data.get("estimated_tokens_after").and_then(Value::as_f64).unwrap_or(0.0))
-                );
+                let text = compaction_note(data);
                 self.work(now).steps.push(Step::Event { text, warn: false });
             }
             "compaction_failed" => {

@@ -88,6 +88,17 @@ fn py(v: &Value) -> String {
     }
 }
 
+/// What a compaction did, in tokens; it says so when it was the fallback for a context that no longer fit.
+pub fn compaction_note(data: &Value) -> String {
+    let tokens = |k: &str| kfmt(data.get(k).and_then(Value::as_f64).unwrap_or(0.0));
+    let head = if crate::util::truthy(data.get("fallback")) {
+        "The context was nearly full and was compacted as a fallback"
+    } else {
+        "The context was compacted"
+    };
+    format!("{head}: {} → ≈{} tokens", tokens("tokens_before"), tokens("estimated_tokens_after"))
+}
+
 /// The images a model put into its context to view them: "2 images · 1400×954, 1400×954".
 pub fn viewed_note(viewed: &[Value]) -> String {
     let sizes: Vec<String> = viewed
@@ -415,11 +426,7 @@ impl Renderer {
             }
             "compaction_start" => self.dim(" … compacting the context"),
             "compaction" => {
-                let t = format!(
-                    " ↺ The context was compacted: {} → ≈{} tokens",
-                    kfmt(data.get("tokens_before").and_then(Value::as_f64).unwrap_or(0.0)),
-                    kfmt(data.get("estimated_tokens_after").and_then(Value::as_f64).unwrap_or(0.0))
-                );
+                let t = format!(" ↺ {}", compaction_note(data));
                 self.dim(&t);
             }
             "compaction_failed" => {
@@ -471,6 +478,13 @@ mod tests {
         assert_eq!(
             edit_note(&json!({"before": 10, "after": 4, "images_before": 2, "images_after": 1})),
             "10 → 4 items · -1 image"
+        );
+        let mut data = json!({"tokens_before": 48200, "estimated_tokens_after": 9640, "fallback": false});
+        assert_eq!(compaction_note(&data), "The context was compacted: 48.2K → ≈9.6K tokens");
+        data["fallback"] = json!(true);
+        assert_eq!(
+            compaction_note(&data),
+            "The context was nearly full and was compacted as a fallback: 48.2K → ≈9.6K tokens"
         );
         assert_eq!(viewed_note(&[json!({"w": 1400, "h": 954}), json!({"kb": 12})]), "2 images · 1400×954, 12 KB");
     }
