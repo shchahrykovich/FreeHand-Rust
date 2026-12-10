@@ -1557,6 +1557,25 @@ mod tests {
     }
 
     #[test]
+    fn the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        with_home(|tmp| {
+            let fresh = tmp.join("parent/fresh");
+            std::env::set_var("FREEHAND_HOME", &fresh);
+            assert_eq!(auth::home(), fresh);
+            assert_eq!(mode(&fresh), 0o700);
+            assert_ne!(mode(&tmp.join("parent")), 0o700, "only the home itself is closed");
+            let old = tmp.join("old");
+            std::fs::create_dir(&old).unwrap();
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::set_var("FREEHAND_HOME", &old);
+            auth::home();
+            assert_eq!(mode(&old), 0o700);
+        });
+    }
+
+    #[test]
     fn titles() {
         assert_eq!(clean_title("**Title: \"Fix the parser\".**"), "Fix the parser\""); // as the Python clean_title
         assert_eq!(clean_title("**Fix the parser**"), "Fix the parser");

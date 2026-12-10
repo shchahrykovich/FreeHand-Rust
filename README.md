@@ -70,7 +70,7 @@ settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles.
 
 ## Files
 
-Everything lives in `$FREEHAND_HOME` (default `~/.freehand`):
+Everything lives in `$FREEHAND_HOME` (default `~/.freehand`), a directory only you can open (mode 0700):
 
 | Path | What |
 | --- | --- |

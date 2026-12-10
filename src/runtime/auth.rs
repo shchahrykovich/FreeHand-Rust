@@ -11,11 +11,12 @@ use base64::Engine;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 pub const AGENT_NAME: &str = "Freehand";
@@ -55,11 +56,36 @@ impl std::fmt::Display for AuthError {
     }
 }
 
+/// $FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
+///
+/// Everything under it (sessions, transcripts, traces, logs) is written with the default umask, so the directory
+/// itself is what keeps other local accounts out. A home created or left wider by an older version is tightened the
+/// first time this process uses it.
 pub fn home() -> PathBuf {
-    match std::env::var("FREEHAND_HOME") {
+    static PRIVATE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let path = match std::env::var("FREEHAND_HOME") {
         Ok(h) if !h.is_empty() => PathBuf::from(h),
         _ => util::home_dir().join(".freehand"),
+    };
+    if PRIVATE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
+        let _ = make_private(&path); // a home that cannot be changed is used as it is
     }
+    path
+}
+
+fn make_private(path: &Path) -> std::io::Result<()> {
+    if !path.is_dir() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    }
+    let meta = std::fs::metadata(path)?;
+    // SAFETY: getuid only reads the process's user.
+    if meta.permissions().mode() & 0o077 != 0 && meta.uid() == unsafe { libc::getuid() } {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub fn auth_base() -> String {
