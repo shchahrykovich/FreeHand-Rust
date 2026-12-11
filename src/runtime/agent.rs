@@ -2015,27 +2015,59 @@ because waiting does not start a server"),
         Ok(if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 })
     }
 
-    /// Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
-    pub fn add_user_context(&mut self, text: &str) {
+    /// Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`). Fails with
+    /// SessionBusy while another Freehand process runs a turn of this session.
+    pub fn add_user_context(&mut self, text: &str) -> Result<(), TurnError> {
+        // Unlocked, this save could land inside another process's turn and replace what that turn had written.
+        let _lock = self.session_lock()?;
+        self.sync();
         self.load_transcript_if_edited("between turns");
         self.items.push(self.provider.user(&[json!({"type": "input_text", "text": text})]));
         self.journal("user", json!({"text": text, "context_only": true}));
-        let _ = self.save_transcript(true);
+        self.save_transcript(true)?;
+        Ok(())
     }
 
     /// Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply).
+    /// A turn the person stops is tidied here, by `interrupted`, before the Cancelled goes on to the caller.
     pub fn submit(
         &mut self,
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
     ) -> Result<(String, String), TurnError> {
+        self.submit_with(text, images, clear_cancel, Agent::interrupted)
+    }
+
+    /// `submit` with a cleanup of the caller's own for a stopped turn.
+    pub fn submit_with(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+        on_cancel: impl FnOnce(&mut Agent),
+    ) -> Result<(String, String), TurnError> {
         let _lock = self.session_lock()?;
+        self.sync(); // first, so that a stop before the turn began tidies the session as it is
+        let result = self.submitted_turn(text, images, clear_cancel);
+        if matches!(result, Err(TurnError::Cancelled)) {
+            // Saved while the lock is still held: once it is free another process may start a turn, and a save from
+            // here after that would put this process's older transcript over that turn's.
+            on_cancel(self);
+        }
+        result
+    }
+
+    fn submitted_turn(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+    ) -> Result<(String, String), TurnError> {
         if clear_cancel {
             self.reset_cancel();
         }
         self.check_cancel()?;
-        self.sync();
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
         let n_images = images.len();
@@ -2056,7 +2088,8 @@ because waiting does not start a server"),
         Ok((status, summary))
     }
 
-    /// The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
+    /// The person stopped the turn. Close tool calls left without a result so the transcript stays valid. `submit`
+    /// calls this itself, under the session lock; call it only for a turn that did not go through it.
     pub fn interrupted(&mut self) {
         for call_id in self.provider.open_calls(&self.items) {
             let r = self.provider.tool_result(&call_id, "[interrupted by the user before this finished]");

@@ -243,9 +243,6 @@ impl Chat {
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let result = agent.submit(&body, vec![], true);
-            if matches!(result, Err(TurnError::Cancelled)) {
-                agent.interrupted();
-            }
             agent.observer = None;
             let _ = tx.send(Msg::Done(Box::new(agent), result));
             notify();

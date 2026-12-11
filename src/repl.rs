@@ -291,7 +291,6 @@ impl Repl {
                 }
             }
             Err(TurnError::Cancelled) => {
-                self.agent.interrupted();
                 self.renderer.lock().unwrap().warn("Interrupted · tell the model what to do instead");
             }
             Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
@@ -336,7 +335,14 @@ impl Repl {
             }
         }
         let shared = format!("I ran this command myself:\n$ {command}\n{}\n[exit {rc}]", output.trim_end());
-        self.agent.add_user_context(&shared);
+        match self.agent.add_user_context(&shared) {
+            Ok(()) => {}
+            Err(TurnError::SessionBusy(_)) => self.renderer.lock().unwrap().warn(
+                "The model is working on this session in another Freehand window or terminal; this output was not \
+                shared.",
+            ),
+            Err(e) => self.renderer.lock().unwrap().error(&e.to_string()),
+        }
     }
 
     fn switch_to(&mut self, d: PathBuf) {

@@ -731,3 +731,140 @@ fn a_slow_reply_between_keepalives_is_not_cut() {
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     assert!(a.meta["finish_summary"].as_str().unwrap().ends_with("there"));
 }
+
+/// A second Agent on the same session folder stands for another process: each takes the session's lock on a file
+/// descriptor of its own.
+fn free(root: &Path) -> bool {
+    freehand::util::FileLock::try_exclusive(&root.join(".state/session.lock")).unwrap().is_some()
+}
+
+/// The last line of every message of the person.
+fn said_by_the_person(root: &Path) -> Vec<String> {
+    transcript(root)
+        .iter()
+        .filter(|i| i["role"] == "user")
+        .map(|i| i["content"][0]["text"].as_str().unwrap().lines().last().unwrap().to_string())
+        .collect()
+}
+
+/// Stop the turn as its first command starts.
+fn stop_at_the_first_command(a: &mut Agent) {
+    let shared = a.shared.clone();
+    a.observer = Some(Box::new(move |kind, _| {
+        if kind == "tool_start" {
+            shared.cancel();
+        }
+    }));
+}
+
+#[test]
+fn submit_tidies_a_stopped_turn_itself() {
+    // Upstream #497: the caller saved the stopped turn after the session lock was free again.
+    let fake = serve(vec![responses_call("call_1", "sleep 30")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    stop_at_the_first_command(&mut a);
+    assert!(matches!(a.submit("run a command", vec![], true), Err(TurnError::Cancelled)));
+    assert_eq!(journal_kinds(&root).iter().filter(|k| *k == "interrupt").count(), 1);
+    let items = transcript(&root);
+    let outputs: Vec<&Value> =
+        items.iter().filter(|i| i["type"] == "function_call_output").map(|i| &i["output"]).collect();
+    assert_eq!(outputs, ["[interrupted by the user before this finished]"]);
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".state/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["status"], "idle");
+    assert!(free(&root));
+}
+
+#[test]
+fn output_shared_between_turns_goes_after_what_another_window_did() {
+    let fake = serve(vec![responses_text("hi")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let (mut here, mut there) = (agent(&root), agent(&root));
+    here.start().unwrap();
+    there.start().unwrap();
+    assert_eq!(there.submit("hello from the other window", vec![], true).unwrap().1, "hi");
+    here.add_user_context("I ran this command myself:\n$ true").unwrap();
+    assert_eq!(said_by_the_person(&root), ["hello from the other window", "$ true"]);
+    assert!(!journal_kinds(&root).contains(&"transcript_edit".to_string()), "their turn is not an edit by hand");
+}
+
+#[test]
+fn the_cleanup_of_a_stopped_turn_runs_under_the_session_lock() {
+    let fake = serve(vec![responses_call("call_1", "sleep 30")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    stop_at_the_first_command(&mut a);
+    let mut was_free = vec![];
+    let result = a.submit_with("run a command", vec![], true, |a| {
+        was_free.push(free(&a.h));
+        a.interrupted();
+    });
+    assert!(matches!(result, Err(TurnError::Cancelled)));
+    assert_eq!(was_free, [false]);
+    assert!(free(&root));
+}
+
+#[test]
+fn output_is_not_shared_into_a_turn_another_window_is_running() {
+    let fake = serve(vec![responses_text("hi")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.submit("hello", vec![], true).unwrap();
+    let before = transcript(&root);
+    let lock = freehand::util::FileLock::try_exclusive(&root.join(".state/session.lock")).unwrap().unwrap();
+    assert!(matches!(a.add_user_context("not now"), Err(TurnError::SessionBusy(_))));
+    assert_eq!(transcript(&root), before);
+    drop(lock);
+    a.add_user_context("now").unwrap();
+    assert_eq!(said_by_the_person(&root), ["hello", "now"]);
+}
+
+#[test]
+fn a_turn_stopped_before_it_began_keeps_what_another_window_did() {
+    let fake = serve(vec![responses_text("hi")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let (mut here, mut there) = (agent(&root), agent(&root));
+    here.start().unwrap();
+    there.start().unwrap();
+    there.submit("hello from the other window", vec![], true).unwrap();
+    here.shared.cancel(); // in the moment before the turn takes the lock
+    assert!(matches!(here.submit("never sent", vec![], false), Err(TurnError::Cancelled)));
+    assert_eq!(said_by_the_person(&root), ["hello from the other window"]);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_message_stopped_on_the_command_line_is_tidied_once() {
+    let home = setup();
+    let fake = serve(vec![responses_text("first"), responses_call("call_1", "sleep 30")]);
+    let config = json!({"api_base": format!("{}/v1", fake.base), "api_key_env": KEY_ENV, "model": "gpt-6.1-sol"});
+    let work = tempfile::tempdir().unwrap();
+    let d = freehand::session::create(Some(work.path()), true, config.as_object().unwrap(), true).unwrap();
+    let mut a = agent(&d);
+    a.start().unwrap();
+    a.submit("say first", vec![], true).unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["-p", "run a command", "--resume", &d.file_name().unwrap().to_string_lossy()])
+        .current_dir(work.path())
+        .env("FREEHAND_HOME", home)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    while !journal_kinds(&d).contains(&"tool_call".to_string()) && t0.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: a signal to the child this test started and has not waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    let kinds = journal_kinds(&d);
+    assert_eq!(kinds.iter().filter(|k| *k == "interrupt").count(), 1);
+    assert_eq!(kinds.last().unwrap(), "finish");
+    let meta: Value = serde_json::from_str(&std::fs::read_to_string(d.join(".state/meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["status"], "interrupted");
+}

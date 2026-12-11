@@ -423,6 +423,11 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         }
     }
     watch_interrupts(&agent.shared);
+    let stopped = |agent: &mut Agent| {
+        renderer.lock().unwrap().close_line();
+        agent.interrupted();
+        agent.finish("interrupted", "interrupted by the user");
+    };
     let result: Result<(String, String, i32), TurnError> = match message {
         None => agent.run().map(|rc| {
             let status = agent.meta.get("status").and_then(Value::as_str).unwrap_or("").to_string();
@@ -443,7 +448,9 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
                 return (2, problem);
             }
             record_message(d, agent.items.len(), text);
-            agent.submit(text, vec![], false).map(|(status, summary)| {
+            // For a message, submit_with runs `stopped` while it holds the session lock, so the save cannot land in a
+            // turn another process started on this session after the lock was let go.
+            agent.submit_with(text, vec![], false, stopped).map(|(status, summary)| {
                 let rc = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
                 (status, summary, rc)
             })
@@ -452,9 +459,9 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
     let (status, summary, rc) = match result {
         Ok(r) => r,
         Err(TurnError::Cancelled) => {
-            renderer.lock().unwrap().close_line();
-            agent.interrupted();
-            agent.finish("interrupted", "interrupted by the user");
+            if message.is_none() {
+                stopped(&mut agent);
+            }
             return (130, String::new());
         }
         Err(e) => return (1, e.to_string()),
