@@ -43,6 +43,8 @@ freehand status                  # what is signed in
 ```
 
 An API key in the environment also works, for example `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+These two are sent only to OpenAI's and Anthropic's own addresses. With an `--api-base` of your own (a gateway, a
+proxy, a local server) no key is sent unless `--api-key-env` (or `api_key_env` in `config.json`) names one.
 
 ## Use
 

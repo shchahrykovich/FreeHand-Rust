@@ -666,17 +666,13 @@ impl Provider for Anthropic {
             });
         }
         let Some(token) = token else {
-            let env = req
-                .cfg
-                .get("api_key_env")
-                .and_then(Value::as_str)
-                .filter(|e| !e.is_empty())
-                .unwrap_or(self.api_key_env());
+            let need = match super::key_env(req.cfg, self.name()) {
+                Some(env) => format!("set {env}"),
+                None => "name the variable that holds the key for this address (\"api_key_env\")".to_string(),
+            };
             return Err(CallError::Http {
                 status: 401,
-                body: crate::pyjson::dumps(
-                    &json!({"error": {"type": "authentication_error", "message": format!("set {env}")}}),
-                ),
+                body: crate::pyjson::dumps(&json!({"error": {"type": "authentication_error", "message": need}})),
                 retry_after: None,
             });
         };

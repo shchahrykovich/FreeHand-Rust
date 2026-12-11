@@ -538,7 +538,7 @@ pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
 fn identity(config: &Map<String, Value>) -> (String, String, String, String, Value) {
     let name =
         config.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(RESPONSES).to_string();
-    let (default_base, default_env) = providers::defaults(&name);
+    let default_base = providers::defaults(&name).0;
     let base = config
         .get("api_base")
         .and_then(Value::as_str)
@@ -550,8 +550,7 @@ fn identity(config: &Map<String, Value>) -> (String, String, String, String, Val
     if mode == "auto" && (name != RESPONSES || base != default_base.trim_end_matches('/')) {
         mode = "api_key".into();
     }
-    let env =
-        config.get("api_key_env").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default_env).to_string();
+    let env = providers::key_env(config, &name).unwrap_or_default();
     (name, base, env, mode, config.get("gateway").cloned().unwrap_or(Value::Null))
 }
 
@@ -576,7 +575,7 @@ fn connection_label(config: &Map<String, Value>) -> String {
             pattern = pattern.replace(&regex::escape(&format!("{{{place}}}")), inner);
         }
         let same_base = Regex::new(&format!("^{pattern}$")).map(|r| r.is_match(&base)).unwrap_or(false);
-        let preset_env = s.api_key_env.unwrap_or(providers::defaults(s.provider).1);
+        let preset_env = s.api_key_env.unwrap_or(""); // none (Vertex): an address of its own, signed another way
         if s.provider == name && same_base && env == preset_env {
             return s.label.into();
         }
@@ -662,9 +661,9 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     if name == providers::COPILOT {
         return Some("GitHub Copilot is not supported by the Rust port of Freehand.".into());
     }
-    let (default_base, default_env) = providers::defaults(name);
+    let default_base = providers::defaults(name).0;
     let mode = cfg.get("auth").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("auto");
-    let env = cfg.get("api_key_env").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default_env);
+    let env = providers::key_env(cfg, name).unwrap_or_default();
     if mode == "google" {
         return Some(auth::GOOGLE_UNSUPPORTED.into());
     }
@@ -678,7 +677,7 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     if name == RESPONSES && (mode == "auto" || mode == "chatgpt") && auth::Store::default().has_login() {
         return None; // (only OpenAI's own address gets the sign-in: agent::plan_signs)
     }
-    if (mode == "auto" || mode == "api_key") && providers::api_key(env).is_some() {
+    if (mode == "auto" || mode == "api_key") && providers::api_key(&env).is_some() {
         return None;
     }
     if name == ANTHROPIC {
@@ -799,14 +798,14 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
         .or_else(|| pick(Some(overrides), "provider"))
         .or_else(|| pick(Some(&settings), "provider"))
         .unwrap_or_else(|| RESPONSES.to_string());
-    let (default_base, default_env) = providers::defaults(&name);
+    let default_base = providers::defaults(&name).0;
     let mut config = Map::new();
     config.insert("provider".into(), json!(name));
     config.insert("model".into(), default_model(&name));
     config.insert("reasoning_effort".into(), default_config()["reasoning_effort"].clone());
     config.insert("workdir".into(), json!(cwd.to_string_lossy()));
     config.insert("auth".into(), json!("auto"));
-    config.insert("api_key_env".into(), json!(default_env));
+    config.insert("api_key_env".into(), Value::Null);
     config.insert("retry_budget_s".into(), Value::Null);
     if !default_base.is_empty() {
         config.insert("api_base".into(), json!(default_base));
@@ -843,6 +842,10 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
         let w = pick(Some(&config), "model").and_then(|m| context_window(&m));
         config.insert("context_window".into(), json!(w));
     }
+    // Last, once the address is settled: the provider's own key only goes to the provider's own address.
+    let name = pick(Some(&config), "provider").unwrap_or_else(|| RESPONSES.to_string());
+    let env = providers::key_env(&config, &name);
+    config.insert("api_key_env".into(), json!(env));
     config
 }
 
@@ -1637,6 +1640,10 @@ mod tests {
             assert_eq!(c["model"], "claude-opus-5-5");
             assert_eq!(c["api_key_env"], "ANTHROPIC_API_KEY");
             assert!(!c.contains_key("max_turns"));
+            for provider in [RESPONSES, ANTHROPIC] {
+                let o = json!({"provider": provider, "api_base": "https://gateway.example/v1"});
+                assert_eq!(new_config(cwd, false, o.as_object().unwrap())["api_key_env"], Value::Null);
+            }
         });
     }
 

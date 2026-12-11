@@ -157,6 +157,19 @@ pub fn format_name(name: &str) -> &str {
     }
 }
 
+/// The variable that holds the API key of a session with this config. One the config names is used as named. The
+/// provider's own (OPENAI_API_KEY, ANTHROPIC_API_KEY) stands in only at the provider's own address: that key is that
+/// service's, and an address set for another service must name the key it is to be sent.
+pub fn key_env(cfg: &Map<String, Value>, provider: &str) -> Option<String> {
+    let text = |k: &str| cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    if let Some(named) = text("api_key_env") {
+        return Some(named.to_string());
+    }
+    let (own, env) = defaults(provider);
+    let own = own.trim_end_matches('/');
+    (!own.is_empty() && text("api_base").unwrap_or(own).trim_end_matches('/') == own).then(|| env.to_string())
+}
+
 /// The key named `env_name`: from the environment, else the one saved under that name with
 /// `freehand login <provider>` (auth.json).
 pub fn api_key(env_name: &str) -> Option<String> {
@@ -392,6 +405,24 @@ mod tests {
         assert_eq!(deployment("gpt-6-astra", Some(&acc)), "gpt-6-astra");
         assert_eq!(deployment("gw-", Some(&acc)), "gw-");
         assert_eq!(deployment("x", None), "x");
+    }
+
+    #[test]
+    fn a_providers_own_key_stays_at_its_own_address() {
+        let env = |cfg: Value, name: &str| key_env(cfg.as_object().unwrap(), name);
+        for (name, own) in [(RESPONSES, "OPENAI_API_KEY"), (ANTHROPIC, "ANTHROPIC_API_KEY")] {
+            let base = defaults(name).0;
+            for cfg in [json!({}), json!({"api_base": base}), json!({"api_base": format!("{base}/")})] {
+                assert_eq!(env(cfg, name).as_deref(), Some(own));
+            }
+            let gateway = "https://gateway.example/v1";
+            assert_eq!(env(json!({"api_base": gateway, "api_key_env": null}), name), None);
+            let named = env(json!({"api_base": gateway, "api_key_env": "GATEWAY_KEY"}), name);
+            assert_eq!(named.as_deref(), Some("GATEWAY_KEY"));
+        }
+        // Chat Completions has no address of its own, so no key of its own
+        assert_eq!(env(json!({"api_base": "https://api.openai.com/v1"}), CHAT), None);
+        assert_eq!(env(json!({}), CHAT), None);
     }
 
     #[test]

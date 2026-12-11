@@ -868,3 +868,107 @@ fn a_message_stopped_on_the_command_line_is_tidied_once() {
     let meta: Value = serde_json::from_str(&std::fs::read_to_string(d.join(".state/meta.json")).unwrap()).unwrap();
     assert_eq!(meta["status"], "interrupted");
 }
+
+const OPENAI: &str = "sk-openai-made-up";
+
+/// A session as the command line creates it, and its first turn.
+fn first_turn(config: Value) -> (PathBuf, (String, String)) {
+    setup();
+    freehand::runtime::auth::Store::default().set_api_key("OPENAI_API_KEY", Some(OPENAI)).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let d = freehand::session::create(Some(work.path()), true, config.as_object().unwrap(), true).unwrap();
+    let mut a = agent(&d);
+    a.start().unwrap();
+    let said = a.submit("hi", vec![], true).unwrap();
+    (d, said)
+}
+
+fn saved_config(d: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(d.join("config.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn another_address_is_not_sent_the_openai_key() {
+    // Upstream #498: an api_base without a key variable got OPENAI_API_KEY, a key of another service.
+    for (provider, reply) in [("openai-chat", chat_text("ok")), ("openai-responses", responses_text("ok"))] {
+        let fake = serve(vec![reply]);
+        let base = format!("{}/v1", fake.base);
+        let (d, said) = first_turn(json!({"provider": provider, "api_base": base, "model": "some-model"}));
+        assert_eq!(said, ("replied".to_string(), "ok".to_string()), "a local server that needs no key still answers");
+        assert_eq!(fake.requests.lock().unwrap()[0].header("authorization"), None, "{provider}");
+        assert_eq!(saved_config(&d)["api_key_env"], Value::Null);
+    }
+}
+
+#[test]
+fn another_address_is_sent_the_key_that_is_named_for_it() {
+    for (env, key) in [(KEY_ENV, KEY), ("OPENAI_API_KEY", OPENAI)] {
+        let fake = serve(vec![chat_text("ok")]);
+        let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model",
+            "api_key_env": env});
+        first_turn(config);
+        let sent = fake.requests.lock().unwrap()[0].header("authorization").unwrap().to_string();
+        let real = std::env::var(env).unwrap_or(key.to_string());
+        assert!(sent == format!("Bearer {real}"), "{env} signs the request");
+    }
+}
+
+#[test]
+fn a_saved_session_without_a_key_name_does_not_fall_back_to_the_openai_key() {
+    let fake = serve(vec![chat_text("first"), chat_text("second")]);
+    let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model"});
+    let (d, _) = first_turn(config);
+    let mut cfg = saved_config(&d);
+    cfg.as_object_mut().unwrap().shift_remove("api_key_env"); // the runtime's default used to stand in for it
+    std::fs::write(d.join("config.json"), cfg.to_string()).unwrap();
+    let mut a = agent(&d);
+    a.start().unwrap();
+    a.submit("again", vec![], true).unwrap();
+    assert_eq!(a.cfg["api_key_env"], Value::Null);
+    assert_eq!(fake.requests.lock().unwrap()[1].header("authorization"), None);
+}
+
+#[test]
+fn a_rejected_request_that_carried_no_key_says_how_to_name_one() {
+    let fake = serve(vec![Reply::Status(401, r#"{"error": {"message": "missing bearer token"}}"#.into())]);
+    let config = json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base), "model": "some-model"});
+    let (_, (status, said)) = first_turn(config);
+    assert_eq!(status, "error");
+    assert_eq!(
+        said,
+        "127.0.0.1 asked for an API key and none was sent (HTTP 401): missing bearer token. Name the variable that \
+         holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+    );
+
+    // the Messages provider stops before it sends anything
+    let fake = serve(vec![]);
+    let (_, (_, said)) =
+        first_turn(json!({"provider": "anthropic", "api_base": fake.base.clone(), "model": "claude-opus-5-5"}));
+    assert!(said.contains("name the variable that holds the key for this address (\"api_key_env\")"), "{said}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn listing_models_at_another_address_does_not_send_the_openai_key() {
+    let list = || Reply::Status(200, r#"{"data": [{"id": "m1"}]}"#.into());
+    let fake = serve(vec![list(), list()]);
+    let home = tempfile::tempdir().unwrap();
+    let models = |settings: Value| {
+        std::fs::write(home.path().join("config.json"), settings.to_string()).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .arg("models")
+            .env("FREEHAND_HOME", home.path())
+            .env("OPENAI_API_KEY", OPENAI)
+            .env(KEY_ENV, KEY)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "m1\n");
+    };
+    let base = format!("{}/v1", fake.base);
+    models(json!({"provider": "openai-chat", "api_base": base}));
+    models(json!({"provider": "openai-chat", "api_base": base, "api_key_env": KEY_ENV}));
+    let reqs = fake.requests.lock().unwrap().clone();
+    let sent: Vec<Option<&str>> = reqs.iter().map(|r| r.header("authorization")).collect();
+    assert_eq!(sent, [None, Some(&*format!("Bearer {KEY}"))]);
+}

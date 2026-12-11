@@ -783,8 +783,13 @@ impl Agent {
         })();
         match parsed {
             Ok(data) => {
+                let names_a_key = truthy(data.get("api_key_env"));
                 let mut cfg = default_config();
                 cfg.extend(data);
+                if !names_a_key {
+                    // Not the default OPENAI_API_KEY for a config that names none: key_env decides, by the address.
+                    cfg.insert("api_key_env".into(), Value::Null);
+                }
                 self.cfg = cfg;
             }
             Err(e) => self
@@ -1073,12 +1078,8 @@ each got an error result. Re-run them if still needed."
             return auth::Store::default().access_token(force_refresh).map(|t| (Some(t), "chatgpt"));
         }
         if mode == "auto" || mode == "api_key" {
-            let env = cfg
-                .get("api_key_env")
-                .and_then(Value::as_str)
-                .filter(|e| !e.is_empty())
-                .unwrap_or(self.provider.api_key_env());
-            if let Some(key) = providers::api_key(env) {
+            let env = providers::key_env(cfg, self.provider.name());
+            if let Some(key) = env.and_then(|e| providers::api_key(&e)) {
                 return Ok((Some(key), "api_key"));
             }
         }
@@ -1358,14 +1359,7 @@ because waiting does not start a server"),
             detail.push('.');
         }
         let chatgpt = self.meta.get("auth").and_then(Value::as_str) == Some("chatgpt");
-        let env = {
-            let e = self.cfg_str("api_key_env");
-            if e.is_empty() {
-                self.provider.api_key_env().to_string()
-            } else {
-                e
-            }
-        };
+        let env = providers::key_env(&self.cfg, self.provider.name());
         let retried = if exc.retried_s > 0.0 {
             format!(", still after retrying for {:.0}s", exc.retried_s)
         } else {
@@ -1375,10 +1369,16 @@ because waiting does not start a server"),
         match s {
             0 => format!("No answer from {host}{retried}: {detail}"),
             401 => {
-                let fix = if chatgpt {
-                    format!("Run {} to sign in again.", self.login_hint)
-                } else {
-                    format!("Check the key in ${env}, or save a new one with {}.", self.login_hint)
+                let fix = match env {
+                    _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
+                    Some(env) => format!("Check the key in ${env}, or save a new one with {}.", self.login_hint),
+                    // nothing was sent to refuse: the provider's own key stays with the provider's own address
+                    None => {
+                        return format!(
+                            "{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that \
+                             holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+                        )
+                    }
                 };
                 format!(
                     "{host} did not accept the {} (HTTP 401): {detail} {fix}",
