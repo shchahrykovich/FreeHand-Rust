@@ -661,3 +661,73 @@ fn a_schema_error_that_names_image_url_is_not_a_rejected_image() {
     assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "went on".to_string()));
     assert!(journal_kinds(&root).contains(&"image_strip".to_string()));
 }
+
+const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
+const COMMENT: &str = ": keep-alive\n\n";
+
+#[test]
+fn a_stream_of_only_keepalives_times_out_and_is_retried() {
+    // Upstream #483: each keep-alive reset the idle timeout, so the call neither failed nor was retried.
+    let start = sse(&[json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant",
+        "model": "claude-opus-5-5", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}})]);
+    let half = sse(&[json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "half a "}}]})]);
+    let created = sse(&[json!({"type": "response.created", "response": {"id": "resp_0"}})]);
+    let beat = "event: keepalive\ndata: {\"type\": \"keepalive\", \"sequence_number\": 7}\n\n";
+    let claude = || anthropic_reply(&[json!({"type": "text", "text": "done"})], "end_turn");
+    let cases = [
+        ("anthropic", start.clone(), PING, claude()),
+        ("anthropic", start, COMMENT, claude()),
+        ("openai-chat", half, COMMENT, chat_text("done")),
+        ("openai-responses", created.clone(), COMMENT, responses_text("done")),
+        ("openai-responses", created, beat, responses_text("done")),
+    ];
+    // at the same time: each waits for its limit
+    let running = cases.map(|(p, head, beat, reply)| std::thread::spawn(move || stalls_once(p, head, beat, reply)));
+    for case in running {
+        case.join().unwrap();
+    }
+}
+
+fn stalls_once(provider: &str, head: String, beat: &'static str, reply: Reply) {
+    let fake = serve(vec![Reply::Stall { head, beat }, reply]);
+    let mut config = json!({"model": "some-model", "provider": provider, "stream_idle_timeout_ms": 500});
+    if provider == "anthropic" {
+        config["api_base"] = json!(fake.base);
+    }
+    let (_tmp, root) = session(&fake, config, "t");
+    let mut a = agent(&root);
+    let retries = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let seen = retries.clone();
+    a.observer = Some(Box::new(move |kind, data| {
+        if kind == "retry" {
+            seen.lock().unwrap().push(data["detail"].as_str().unwrap().to_string());
+        }
+    }));
+    assert_eq!(a.run().unwrap(), 0, "{provider}");
+    assert_eq!(a.meta["finish_summary"], "done");
+    assert_eq!(fake.hung_up.load(std::sync::atomic::Ordering::SeqCst), 1, "{provider}: the connection was closed");
+    assert!(!json!(transcript(&root)).to_string().contains("half a "));
+    let why = "the service did not answer in time (only keep-alives and no reply data for 2 s)";
+    assert_eq!(retries.lock().unwrap()[0], why, "{provider}");
+}
+
+#[test]
+fn a_slow_reply_between_keepalives_is_not_cut() {
+    // Each part comes well within the limit (2 s); the whole reply takes longer than it.
+    let Reply::Sse(reply) =
+        anthropic_reply(&["slow ", "but ", "all ", "there"].map(|t| json!({"type": "text", "text": t})), "end_turn")
+    else {
+        unreachable!()
+    };
+    let parts: Vec<String> = reply.split_inclusive("\n\n").map(str::to_string).collect();
+    let fake = serve(vec![Reply::Slow { parts, beat: PING }]);
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic", "api_base": fake.base,
+        "stream_idle_timeout_ms": 500});
+    let (_tmp, root) = session(&fake, config, "t");
+    let mut a = agent(&root);
+    let began = Instant::now();
+    assert_eq!(a.run().unwrap(), 0);
+    assert!(began.elapsed() > Duration::from_secs(2), "the reply has to outlast the limit for this to show anything");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert!(a.meta["finish_summary"].as_str().unwrap().ends_with("there"));
+}

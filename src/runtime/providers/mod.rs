@@ -260,8 +260,7 @@ impl<'a> Sse<'a> {
                     self.ended = true;
                     return Ok(if data.is_empty() { None } else { Some((event, data.join("\n"))) });
                 }
-                Err(ReadError::Cancelled) => return Err(CallError::Cancelled),
-                Err(ReadError::Net(n)) => return Err(CallError::StreamInterrupted(interrupted_text(&n))),
+                Err(e) => return Err(read_failure(e)),
             };
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches(['\r', '\n']);
@@ -286,11 +285,16 @@ impl<'a> Sse<'a> {
     }
 }
 
-fn interrupted_text(n: &NetError) -> String {
-    match n {
-        NetError::Timeout(_) => "the service did not answer in time".into(),
-        _ => format!("the connection was cut before the reply was finished ({})", n.message()),
-    }
+fn read_failure(e: ReadError) -> CallError {
+    CallError::StreamInterrupted(match e {
+        ReadError::Cancelled => return CallError::Cancelled,
+        ReadError::Stalled(limit) => format!(
+            "the service did not answer in time (only keep-alives and no reply data for {} s)",
+            super::agent::fmt_g(limit.as_secs_f64())
+        ),
+        ReadError::Net(NetError::Timeout(_)) => "the service did not answer in time".into(),
+        ReadError::Net(n) => format!("the connection was cut before the reply was finished ({})", n.message()),
+    })
 }
 
 /// A non-streamed reply that came with HTTP 200: an "error" body is a StreamFailure, anything not `complete` an
@@ -320,6 +324,11 @@ pub fn check_json_reply(data: Value, complete: impl Fn(&Value) -> bool) -> Resul
     }
     Ok(data)
 }
+
+/// A model can be quiet for minutes while the service shows it is alive: Claude thinking with the thinking text omitted
+/// sends nothing but pings until the block is signed, and a long tool argument is held back until it is whole. So a
+/// connection with keep-alives gets several times the silent one's limit, enough for any reply, but not forever.
+pub const KEEPALIVE_GRACE: u32 = 4;
 
 /// What came back from a POST: a stream to read, or a JSON object.
 pub enum Answer {
@@ -352,12 +361,12 @@ pub fn post(
     let ctype = resp.content_type.to_lowercase();
     let wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     if ctype.contains("event-stream") || (wants_stream && !ctype.contains("json")) {
+        resp.stall_after(hooks.idle_timeout().saturating_mul(KEEPALIVE_GRACE));
         return Ok(Answer::Stream(resp));
     }
     let bytes = match resp.read_all() {
         Ok(b) => b,
-        Err(ReadError::Cancelled) => return Err(CallError::Cancelled),
-        Err(ReadError::Net(n)) => return Err(CallError::StreamInterrupted(interrupted_text(&n))),
+        Err(e) => return Err(read_failure(e)),
     };
     serde_json::from_slice(&bytes).map(Answer::Json).map_err(|e| CallError::Json(e.to_string()))
 }
