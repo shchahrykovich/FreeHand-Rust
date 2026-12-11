@@ -605,3 +605,59 @@ fn the_fallback_summarizes_once_on_overflow_then_retries() {
     assert_eq!(a.run_turn(true).unwrap().0, "context_full");
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
+
+const IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
+
+fn chat_text(text: &str) -> Reply {
+    let chunk = json!({"model": "m", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]});
+    Reply::Sse(sse(&[chunk]) + "data: [DONE]\n\n")
+}
+
+#[test]
+fn chat_422_that_names_a_message_restores_the_last_accepted_transcript() {
+    // Upstream #239: every later request of the session failed the same way.
+    let rejection = json!({"error": {"message": "Failed to deserialize the JSON body into the target type: \
+        messages[2]: missing field `tool_call_id` at line 1 column 153954"}});
+    let fake = serve(vec![chat_text("first"), Reply::Status(422, rejection.to_string()), chat_text("recovered")]);
+    let (_tmp, root) = session(&fake, json!({"model": "some-model", "provider": "openai-chat"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("hello", vec![], true).unwrap().0, "replied");
+    let mut items = transcript(&root);
+    items.push(json!({"role": "tool", "content": "result without an id"}));
+    std::fs::write(root.join("transcript.json"), json!({"items": items}).to_string()).unwrap();
+    assert_eq!(a.submit("again", vec![], true).unwrap(), ("replied".to_string(), "recovered".to_string()));
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[2].body["messages"].to_string().contains("HTTP 422"));
+    assert!(!transcript(&root).iter().any(|i| i["role"] == "tool"));
+    assert_eq!(journal_kinds(&root).iter().filter(|k| *k == "transcript_revert").count(), 1);
+    assert_eq!(a.meta["transcript_edit_pending"], false);
+}
+
+#[test]
+fn a_schema_error_that_names_image_url_is_not_a_rejected_image() {
+    let message = "messages[1]: unknown variant `input_text`, expected one of `text`, `image_url`, `file`";
+    let fake = serve(vec![Reply::Status(422, json!({"error": {"message": message}}).to_string()), chat_text("no")]);
+    let (_tmp, root) = session(&fake, json!({"model": "some-model", "provider": "openai-chat"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.items.push(json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": IMAGE}}]}));
+    a.save_transcript(true).unwrap();
+    assert_eq!(a.run_turn(true).unwrap().0, "error");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(transcript(&root)[0]["content"][0]["image_url"]["url"], IMAGE);
+    let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap_or_default();
+    assert!(!journal.contains("image_strip"), "{journal}");
+
+    // an error about the image itself still drops the attachments
+    let invalid = json!({"error": {"message": "Invalid image: cannot be decoded"}}).to_string();
+    let fake = serve(vec![Reply::Status(400, invalid), chat_text("went on")]);
+    let (_tmp, root) = session(&fake, json!({"model": "some-model", "provider": "openai-chat"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.items.push(json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": IMAGE}}]}));
+    a.save_transcript(true).unwrap();
+    assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "went on".to_string()));
+    assert!(journal_kinds(&root).contains(&"image_strip".to_string()));
+}

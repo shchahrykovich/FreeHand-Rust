@@ -286,20 +286,27 @@ fn mark_anthropic_cache(messages: &mut [Value]) {
     }
 }
 
-/// Repair known image wrappers on send; the editable transcript keeps the original attachments.
-pub fn normalize_images(items: &[Value]) -> Vec<Value> {
-    fn image(block: &Value) -> Value {
+/// Repair known content-part wrappers on send; the editable transcript keeps the original attachments and block names.
+pub fn normalize_parts(items: &[Value]) -> Vec<Value> {
+    fn part(block: &Value) -> Value {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut cache = Map::new();
+        if let Some(c) = block.get("cache_control") {
+            cache.insert("cache_control".into(), c.clone());
+        }
+        if let (true, Some(Value::String(text))) = (matches!(kind, "input_text" | "output_text"), block.get("text")) {
+            let mut out = Map::new();
+            out.insert("type".into(), json!("text"));
+            out.insert("text".into(), json!(text));
+            out.extend(cache);
+            return Value::Object(out);
+        }
         if !["image_url", "input_image", "image"].contains(&kind) {
             return block.clone();
         }
         let mut raw = block.get("image_url").cloned().unwrap_or(Value::Null);
         if kind == "image_url" && raw.get("url").and_then(Value::as_str).map(|u| !u.is_empty()).unwrap_or(false) {
             return block.clone();
-        }
-        let mut cache = Map::new();
-        if let Some(c) = block.get("cache_control") {
-            cache.insert("cache_control".into(), c.clone());
         }
         let mut detail = block.get("detail").cloned().unwrap_or(Value::Null);
         if kind == "image" {
@@ -350,7 +357,7 @@ pub fn normalize_images(items: &[Value]) -> Vec<Value> {
         .map(|m| match m.get("content") {
             Some(Value::Array(c)) => {
                 let mut m = m.clone();
-                m["content"] = Value::Array(c.iter().map(image).collect());
+                m["content"] = Value::Array(c.iter().map(part).collect());
                 m
             }
             _ => m.clone(),
@@ -379,7 +386,7 @@ impl Chat {
         let mistral = host.ends_with("mistral.ai") || starts_any(&slug, MISTRAL_MODELS);
         let mut id_map = HashMap::new();
         let mut messages = vec![json!({"role": "system", "content": req.prompt})];
-        for it in normalize_images(req.items) {
+        for it in normalize_parts(req.items) {
             let role = it.get("role").and_then(Value::as_str).unwrap_or("").to_string();
             if role == "assistant" {
                 let mut m = it.as_object().cloned().unwrap_or_default();
@@ -953,7 +960,27 @@ mod tests {
         let items =
             vec![json!({"role": "user", "content": [{"type": "image_url", "image_url": {"image_url": {"url": "data:x",
                 "detail": "low"}}}]})];
-        let out = normalize_images(&items);
+        let out = normalize_parts(&items);
         assert_eq!(out[0]["content"][0], json!({"type": "image_url", "image_url": {"url": "data:x", "detail": "low"}}));
+    }
+
+    #[test]
+    fn responses_text_parts_become_plain_text_parts() {
+        // Upstream #239: a model that edits its transcript may write the text parts of the Responses API.
+        let items = vec![
+            json!({"role": "user", "content": [
+                {"type": "input_text", "text": "look", "cache_control": {"type": "ephemeral"}},
+                {"type": "input_image", "image_url": "data:x"}]}),
+            json!({"role": "assistant", "content": [{"type": "output_text", "text": "seen", "annotations": []}]}),
+            json!({"role": "user", "content": [{"type": "input_text", "text": 1}, {"type": "text", "text": "t"}]}),
+        ];
+        let out = normalize_parts(&items);
+        assert_eq!(
+            out[0]["content"],
+            json!([{"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url", "image_url": {"url": "data:x"}}])
+        );
+        assert_eq!(out[1]["content"], json!([{"type": "text", "text": "seen"}]));
+        assert_eq!(out[2]["content"], items[2]["content"], "not a known wrapper: sent as it is");
     }
 }

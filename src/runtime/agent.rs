@@ -381,7 +381,7 @@ impl ModelError {
             // Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
             static A: OnceLock<Regex> = OnceLock::new();
             static B: OnceLock<Regex> = OnceLock::new();
-            return regex(&A, r"(?i)\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b").is_match(&message)
+            return regex(&A, r"(?i)\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?:\s|:|$)").is_match(&message)
                 && regex(&B, r"(?i)\b(?:missing field|invalid type|unknown variant|unknown field)\b")
                     .is_match(&message);
         }
@@ -2208,7 +2208,8 @@ because waiting does not start a server"),
                         continue;
                     }
                     let image_rejected = ((exc.status == 400 || exc.status == 422)
-                        && regex(&IMG, r"(?i)image|vision|multimodal").is_match(&exc.body))
+                        && (regex(&IMG, r"(?i)\b(?:image|vision|multimodal)\b").is_match(&exc.body)
+                            || image_input_error(&exc.body)))
                         || (exc.status == 200 && image_input_error(&exc.body));
                     if image_rejected && self.provider.strip_images(&mut self.items) > 0 {
                         // A rejected image part poisons every later request: drop the attachments and keep going.
@@ -2493,6 +2494,19 @@ mod tests {
         let m = ModelError::new(422, r#"{"detail": "messages[3].content: missing field `text`"}"#);
         assert!(m.rejects_transcript_edit());
         assert!(!ModelError::new(422, r#"{"detail": "tools[0]: missing field"}"#).rejects_transcript_edit());
+        // Upstream #239: the message itself is named, not its content
+        for (message, rejected) in [
+            ("messages[121]: missing field `tool_call_id` at line 1 column 153954", true),
+            ("messages[1]: unknown variant `input_text`, expected one of `text`, `image_url`, `file`", true),
+            ("input.3: invalid type", true),
+            ("reasoning_effort: invalid value", false),
+            ("messages[1].content: exceeds the service size limit", false),
+            ("messages[1].name: unknown field", false),
+            ("missing field `url`", false),
+        ] {
+            let m = ModelError::new(422, json!({"error": {"message": message}}).to_string());
+            assert_eq!(m.rejects_transcript_edit(), rejected, "{message}");
+        }
         let s = ModelError::new(
             200,
             r#"{"error": {"code": "invalid_request_error", "message": "No tool output found for function call c1"}}"#,
