@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `f0e2395f46d07c3b55b51c285fd200db9df9979c` (2026-12-16, version 0.1.5) |
+| Ported from commit | `3a712af82a5a0f3f7097563b7dceae0489e2ed9e` (2026-12-17, version 0.1.5) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline f0e2395..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff f0e2395 Upstream -- src/freehand/runtime`
+2. `git log --oneline 3a712af..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 3a712af Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -107,6 +107,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `@file` completion and image paths in a typed message, and the resizing of a large attached image to fit `image_max_bytes` | `inputs.py`, `attachments.py` | images still work when the model adds them to its transcript; the `image_max_bytes` setting, per connection and per model, is ported |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| Opening a long conversation with its recent turns only, and "Load earlier messages" for the rest | `control.py` (`HistoryIndex`), `export.py`, `server.py`, `web/app.js`, `web/timeline.js` | `freehand app` reads the journal itself and shows every turn at once: a conversation of 300 turns and 3000 commands opened in about 0.1 s (release build, 2026-12-18) |
 | In the model menu of `freehand app`: the other connections' models, favorites and recent models, and the connection and source beside each model | `web/app.js`, `server.py` | the menu lists the active connection's models by name |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | |
