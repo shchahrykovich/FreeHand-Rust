@@ -187,8 +187,9 @@ pub fn default_config() -> Map<String, Value> {
 }
 
 /// The one tool, bash. Its description names the account commands run as (root in most task containers).
-pub fn tool_specs(user: &str) -> Vec<Value> {
-    vec![json!({
+/// Only an interactive turn asks for a description of each command: nobody reads it in a headless run.
+pub fn tool_specs(user: &str, interactive: bool) -> Vec<Value> {
+    let mut spec = json!({
         "type": "function",
         "name": "bash",
         "description": format!(
@@ -202,31 +203,32 @@ pub fn tool_specs(user: &str) -> Vec<Value> {
             "properties": {
                 "command": {"type": "string"},
                 "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
-                "description": {
-                    "type": "string",
-                    "description": "Required: a clear, concise description of what this command does, in active voice \
-                        and in the \
-    person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not \
-    internal \
-    reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without \
-    seeing \
-    the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5–10 English words, or \
-    similarly \
-    concise in the person's language): ls → 'List files in current directory'; git status → 'Show working tree \
-    status'; \
-    npm install → 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, \
-    etc.), add \
-    enough context to clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files \
-    recursively'; \
-    git reset --hard origin/main → 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' → \
-    'Fetch \
-    JSON from URL and extract data array elements'."
-                }
             },
-            "required": ["command", "description"],
+            "required": ["command"],
             "additionalProperties": false
         }
-    })]
+    });
+    if interactive {
+        let params = &mut spec["parameters"];
+        params["properties"]["description"] = json!({
+            "type": "string",
+            "description": concat!(
+                "Required: a clear, concise description of what this command does, in active voice and in the ",
+                "person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain",
+                " words, not internal reasoning. Do not echo the command's text, flags or file paths: the person ",
+                "often reads this description without seeing the command. For simple commands (git, npm, standard ",
+                "CLI tools), keep it brief (about 5–10 English words, or similarly concise in the person's ",
+                "language): ls → 'List files in current directory'; git status → 'Show working tree status'; npm ",
+                "install → 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure",
+                " flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete → 'Find ",
+                "and delete temporary files recursively'; git reset --hard origin/main → 'Discard all local changes",
+                " and match remote main'; curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array ",
+                "elements'.",
+            )
+        });
+        params["required"] = json!(["command", "description"]);
+    }
+    vec![spec]
 }
 
 /// Why a tool call cannot run as given, or None. Streamed tool inputs can arrive truncated or mistyped.
@@ -565,6 +567,8 @@ pub struct Agent {
     retry_waited: f64,
     no_stream_options: bool,
     cache: PromptCache,
+    /// Whether the current turn has a person watching; a session can move between an interface and a script.
+    interactive: bool,
 }
 
 /// What a command's wait ended with.
@@ -770,11 +774,12 @@ impl Agent {
             retry_waited: 0.0,
             no_stream_options: false,
             cache: PromptCache::default(),
+            interactive: true,
         })
     }
 
     pub fn tools(&self) -> Vec<Value> {
-        tool_specs(&self.user)
+        tool_specs(&self.user, self.interactive)
     }
 
     pub fn model(&self) -> String {
@@ -2271,20 +2276,22 @@ because waiting does not start a server"),
         images: Vec<Value>,
         clear_cancel: bool,
     ) -> Result<(String, String), TurnError> {
-        self.submit_with(text, images, clear_cancel, Agent::interrupted)
+        self.submit_with(text, images, clear_cancel, true, Agent::interrupted)
     }
 
-    /// `submit` with a cleanup of the caller's own for a stopped turn.
+    /// `submit` for a caller that says whether a person is watching the turn, with a cleanup of its own for a stopped
+    /// one.
     pub fn submit_with(
         &mut self,
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
+        interactive: bool,
         on_cancel: impl FnOnce(&mut Agent),
     ) -> Result<(String, String), TurnError> {
         let _lock = self.session_lock()?;
         self.sync(); // first, so that a stop before the turn began tidies the session as it is
-        let result = self.submitted_turn(text, images, clear_cancel);
+        let result = self.submitted_turn(text, images, clear_cancel, interactive);
         if matches!(result, Err(TurnError::Cancelled)) {
             // Saved while the lock is still held: once it is free another process may start a turn, and a save from
             // here after that would put this process's older transcript over that turn's.
@@ -2298,6 +2305,7 @@ because waiting does not start a server"),
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
+        interactive: bool,
     ) -> Result<(String, String), TurnError> {
         if clear_cancel {
             self.reset_cancel();
@@ -2312,8 +2320,11 @@ because waiting does not start a server"),
         self.journal("user", json!({"text": text, "images": n_images}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true)?;
-        let (status, summary) = self.run_turn(true)?;
-        let ok = status == "replied" || status == "done";
+        let (mut status, summary) = self.run_turn(interactive)?;
+        if status == "done" {
+            status = "replied".into(); // a headless follow-up still replies within a resumable session
+        }
+        let ok = status == "replied";
         self.meta.insert("status".into(), json!(if ok { "idle".to_string() } else { status.clone() }));
         self.meta.insert("finish_summary".into(), if ok { Value::Null } else { json!(summary) });
         if status == "error" {
@@ -2369,6 +2380,7 @@ because waiting does not start a server"),
     /// replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
     /// condition is reached.
     pub fn run_turn(&mut self, interactive: bool) -> Result<(String, String), TurnError> {
+        self.interactive = interactive;
         let start_turn = ival(&self.meta, "turn");
         let mut empty_replies = 0;
         let mut progress = if self.cfg.get("progress_updates") == Some(&json!(true)) {
@@ -2837,10 +2849,15 @@ mod tests {
 
     #[test]
     fn tool_spec_shape() {
-        let t = &tool_specs("root")[0];
+        let t = &tool_specs("root", true)[0];
         assert_eq!(t["parameters"]["required"], json!(["command", "description"]));
         let keys: Vec<&String> = t["parameters"]["properties"].as_object().unwrap().keys().collect();
         assert_eq!(keys, vec!["command", "timeout_s", "description"]);
         assert!(t["description"].as_str().unwrap().contains("as root in the workdir"));
+        let headless = &tool_specs("root", false)[0];
+        assert_eq!(headless["parameters"]["required"], json!(["command"]));
+        let keys: Vec<&String> = headless["parameters"]["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["command", "timeout_s"]);
+        assert_eq!(headless["description"], t["description"]);
     }
 }

@@ -186,7 +186,7 @@ fn anthropic_messages_stream_with_a_tool_call() {
     assert_eq!(reqs[0].header("anthropic-version"), Some("2023-06-01"));
     assert_eq!(reqs[0].body["stream"], true);
     assert_eq!(reqs[0].body["thinking"], json!({"type": "adaptive"}));
-    assert_eq!(reqs[0].body["tools"][0]["input_schema"]["required"], json!(["command", "description"]));
+    assert_eq!(reqs[0].body["tools"][0]["input_schema"]["required"], json!(["command"]));
     let items = transcript(&root);
     assert_eq!(items[1]["content"][0], json!({"type": "thinking", "thinking": "**Plan** list", "signature": "sig"}));
     assert_eq!(items[1]["content"][1]["input"], json!({"command": "echo claude", "description": "Say"}));
@@ -658,6 +658,46 @@ fn a_stream_that_rejects_an_image_is_recovered_and_the_session_stays_usable() {
     assert!(sent.iter().all(|m| m.contains("keep this text")));
 }
 
+/// The argument names of bash in a request, and the required ones.
+fn bash_arguments(body: &Value) -> (Vec<String>, Value) {
+    let tool = &body["tools"][0];
+    let tool = tool.get("function").unwrap_or(tool);
+    let schema = tool.get("parameters").or_else(|| tool.get("input_schema")).unwrap();
+    (schema["properties"].as_object().unwrap().keys().cloned().collect(), schema["required"].clone())
+}
+
+#[test]
+fn a_headless_run_does_not_ask_for_command_descriptions() {
+    // Upstream #795: nobody reads them there.
+    for (provider, reply) in [
+        ("openai-responses", responses_text("Done.")),
+        ("openai-chat", chat_text("Done.")),
+        ("anthropic", anthropic_reply(&[json!({"type": "text", "text": "Done."})], "end_turn")),
+    ] {
+        let fake = serve(vec![reply]);
+        let (_tmp, root) =
+            session(&fake, json!({"model": "some-model", "provider": provider, "progress_updates": true}), "t");
+        assert_eq!(agent(&root).run().unwrap(), 0);
+        let (names, required) = bash_arguments(&fake.requests.lock().unwrap()[0].body);
+        assert_eq!((names, required), (vec!["command".into(), "timeout_s".into()], json!(["command"])), "{provider}");
+    }
+}
+
+#[test]
+fn a_resumed_session_follows_the_interface_it_is_in_now() {
+    let fake = serve(vec![responses_text("First"), responses_text("Second"), responses_text("Third")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    std::fs::write(root.join("session.json"), "{}").unwrap();
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("interactive", vec![], true).unwrap().1, "First");
+    let script = freehand::cli::run_headless(&root, false, Some("script"), &serde_json::Map::new());
+    assert_eq!(script, (0, "Second".to_string()));
+    assert_eq!(a.submit("again", vec![], true).unwrap(), ("replied".to_string(), "Third".to_string()));
+    let asked: Vec<bool> = fake.requests.lock().unwrap().iter().map(|r| bash_arguments(&r.body).0.len() == 3).collect();
+    assert_eq!(asked, [true, false, true]);
+}
+
 const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
 const COMMENT: &str = ": keep-alive\n\n";
 
@@ -797,7 +837,7 @@ fn the_cleanup_of_a_stopped_turn_runs_under_the_session_lock() {
     a.start().unwrap();
     stop_at_the_first_command(&mut a);
     let mut was_free = vec![];
-    let result = a.submit_with("run a command", vec![], true, |a| {
+    let result = a.submit_with("run a command", vec![], true, true, |a| {
         was_free.push(free(&a.h));
         a.interrupted();
     });

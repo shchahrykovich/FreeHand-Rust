@@ -26,10 +26,10 @@ Compare the model-visible strings with the Python code (needs a checkout of the 
 `$FREEHAND_PY`, for example a `git worktree add ../FreeHand-py Upstream`):
 
 ```bash
-cargo run -q --example dump_specs > /tmp/rs_specs.json && PYTHONPATH=$FREEHAND_PY/src python3 -c "import json; from freehand.runtime import agent; rs=json.load(open('/tmp/rs_specs.json')); print(rs['tools']==agent.tool_specs('root'), rs['config']==agent.DEFAULT_CONFIG)"
+cargo run -q --example dump_specs > /tmp/rs_specs.json && PYTHONPATH=$FREEHAND_PY/src python3 -c "import json; from freehand.runtime import agent; rs=json.load(open('/tmp/rs_specs.json')); print(rs['tools']==agent.tool_specs('root'), rs['headless_tools']==agent.tool_specs('root', interactive=False), rs['config']==agent.DEFAULT_CONFIG)"
 ```
 
-Both values must be `True`.
+All three values must be `True`.
 
 ## Layout
 

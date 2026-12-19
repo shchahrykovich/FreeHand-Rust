@@ -451,7 +451,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             record_message(d, agent.items.len(), text);
             // For a message, submit_with runs `stopped` while it holds the session lock, so the save cannot land in a
             // turn another process started on this session after the lock was let go.
-            agent.submit_with(text, vec![], false, stopped).map(|(status, summary)| {
+            agent.submit_with(text, vec![], false, false, stopped).map(|(status, summary)| {
                 let rc = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
                 (status, summary, rc)
             })
