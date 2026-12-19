@@ -508,7 +508,7 @@ fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
     let name = agent.provider.name();
     let default_base = crate::runtime::providers::defaults(name).0;
     let base = agent.cfg.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()).unwrap_or(default_base);
-    let token = agent.credentials(false).map_err(|e| format!("{e:?}"))?.0;
+    let token = agent.credentials(false).map_err(|e| e.to_string())?.0;
     if token.is_none() && base.trim_end_matches('/') == default_base.trim_end_matches('/') {
         return Err(session::credentials_problem(&agent.cfg).unwrap_or_else(|| "No credential.".into()));
     }

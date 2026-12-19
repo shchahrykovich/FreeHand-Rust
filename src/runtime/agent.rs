@@ -1178,7 +1178,7 @@ each got an error result. Re-run them if still needed."
         }
         if mode == "auto" || mode == "api_key" {
             let env = providers::key_env(cfg, self.provider.name());
-            if let Some(key) = env.and_then(|e| providers::api_key(&e)) {
+            if let Some(key) = env.map_or(Ok(None), |e| providers::request_key(&e))? {
                 return Ok((Some(key), "api_key"));
             }
         }

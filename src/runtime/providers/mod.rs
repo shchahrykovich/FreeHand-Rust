@@ -10,6 +10,7 @@ pub mod chat;
 pub mod convert;
 pub mod responses;
 
+use super::auth::{self, AuthError};
 use super::http::{self, NetError, PostError, ReadError, Streamed};
 use crate::pyjson;
 use serde_json::{json, Map, Value};
@@ -215,18 +216,32 @@ pub fn key_env(cfg: &Map<String, Value>, provider: &str) -> Option<String> {
     (!own.is_empty() && text("api_base").unwrap_or(own).trim_end_matches('/') == own).then(|| env.to_string())
 }
 
-/// The key named `env_name`: from the environment, else the one saved under that name with
-/// `freehand login <provider>` (auth.json).
-pub fn api_key(env_name: &str) -> Option<String> {
+/// The value named `env_name`, without the white space around it: from the environment, else the one saved under that
+/// name with `freehand login <provider>` (auth.json). It can be empty.
+fn named_key(env_name: &str) -> Option<String> {
     if env_name.is_empty() {
         return None;
     }
-    if let Ok(v) = std::env::var(env_name) {
-        if !v.is_empty() {
-            return Some(v);
-        }
+    let saved = || auth::Store::default().api_keys().get(env_name).and_then(Value::as_str).map(str::to_string);
+    let value = std::env::var_os(env_name).filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned());
+    value.or_else(saved).filter(|v| !v.is_empty()).map(|v| v.trim().to_string())
+}
+
+/// The key named `env_name`, to see whether there is one. A request takes `request_key`.
+pub fn api_key(env_name: &str) -> Option<String> {
+    named_key(env_name).filter(|k| !k.is_empty())
+}
+
+/// The key a request is signed with. Only this selected key is validated, not the others that are looked at while a
+/// sign-in is chosen. The transport's error for a bad header includes the entire value, so it must not get one.
+pub fn request_key(env_name: &str) -> Result<Option<String>, AuthError> {
+    let key = named_key(env_name);
+    match &key {
+        Some(k) if k.is_empty() || !k.bytes().all(|b| (b' '..=b'~').contains(&b)) => Err(AuthError::NeedLogin(
+            format!("Invalid API key for {env_name}; check the value for unexpected characters."),
+        )),
+        _ => Ok(key),
     }
-    super::auth::Store::default().api_keys().get(env_name).and_then(Value::as_str).map(str::to_string)
 }
 
 /// The name a request carries for `model`. `accounts` (config "accounts") maps a gateway prefix to one account

@@ -1013,6 +1013,56 @@ fn listing_models_at_another_address_does_not_send_the_openai_key() {
     assert_eq!(sent, [None, Some(&*format!("Bearer {KEY}"))]);
 }
 
+const OTHER: &str = "sk-other-made-up";
+
+/// `freehand ARGS` against `fake` in a home of its own, with `key` in the variable OTHER_API_KEY.
+fn with_other_key(fake: &Fake, saved: Option<&str>, key: Option<&str>, args: &[&str]) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let base = format!("{}/v1", fake.base);
+    let config = json!({"provider": "openai-chat", "model": "fake", "api_base": base, "api_key_env": "OTHER_API_KEY"});
+    std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    if let Some(value) = saved {
+        let auth = json!({"api_keys": {"OTHER_API_KEY": value}});
+        std::fs::write(home.path().join("auth.json"), auth.to_string()).unwrap();
+    }
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"));
+    command.args(args).current_dir(work.path()).env("FREEHAND_HOME", home.path()).env_remove("OTHER_API_KEY");
+    if let Some(value) = key {
+        command.env("OTHER_API_KEY", value);
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn white_space_around_a_key_is_not_sent() {
+    // Upstream #667: a key pasted with its line end.
+    let value = format!("  {OTHER}\r\n");
+    for (saved, env) in [(Some(value.as_str()), None), (None, Some(value.as_str()))] {
+        let fake = serve(vec![chat_text("ok")]);
+        let out = with_other_key(&fake, saved, env, &["-p", "hi"]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{}", String::from_utf8_lossy(&out.stderr));
+        let reqs = fake.requests.lock().unwrap().clone();
+        assert_eq!(reqs[0].header("authorization"), Some(&*format!("Bearer {OTHER}")));
+    }
+}
+
+#[test]
+fn a_malformed_key_is_named_but_never_shown_or_sent() {
+    for value in [format!("{OTHER}\ninvalid"), format!("{OTHER}\u{e9}"), " ".to_string()] {
+        for args in [&["-p", "hi"][..], &["models"]] {
+            let fake = serve(vec![]);
+            let out = with_other_key(&fake, None, Some(&value), args);
+            let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+            let problem = "Invalid API key for OTHER_API_KEY; check the value for unexpected characters.";
+            assert!(said.contains(problem), "{args:?}: {said}");
+            assert!(!said.contains(OTHER) && !said.contains("NeedLogin"), "{args:?}: {said}");
+            assert!(fake.requests.lock().unwrap().is_empty());
+        }
+    }
+}
+
 #[test]
 fn the_aimlapi_preset_signs_in_with_its_own_key_and_address() {
     // Upstream #253: an OpenAI-compatible service listed next to OpenRouter.

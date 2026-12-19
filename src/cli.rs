@@ -958,15 +958,19 @@ fn cmd_models(provider: Option<String>) -> i32 {
             }
         }
     } else {
-        match providers::api_key(&env) {
-            Some(k) => k,
-            None if base.trim_end_matches('/') == default_base.trim_end_matches('/') => {
+        match providers::request_key(&env) {
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+            Ok(Some(k)) => k,
+            Ok(None) if base.trim_end_matches('/') == default_base.trim_end_matches('/') => {
                 let mut cfg = Map::new();
                 cfg.insert("provider".into(), json!(name));
                 eprintln!("{}", session::credentials_problem(&cfg).unwrap_or_else(|| format!("Set {env}.")));
                 return 1;
             }
-            None => String::new(),
+            Ok(None) => String::new(),
         }
     };
     match fetch_models(&name, &token, &base) {
