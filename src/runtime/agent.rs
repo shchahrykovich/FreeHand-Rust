@@ -519,6 +519,12 @@ struct SummaryInput {
     items: Vec<Value>,
 }
 
+/// The conversation before a summary replaced its older part.
+struct Rollback {
+    items: Vec<Value>,
+    edited_pending: bool,
+}
+
 enum Last {
     Model(ModelError),
     Text(String),
@@ -1811,6 +1817,12 @@ because waiting does not start a server"),
     /// Replace the older history with a summary: opt-in, and a last resort while it is off. Returns whether the
     /// transcript was compacted.
     pub fn compact_context(&mut self, force: bool) -> Result<bool, Cancelled> {
+        Ok(self.compact(force)?.is_some())
+    }
+
+    /// `compact_context`, returning what a rejected summary is rolled back to. The last accepted file will not do: it
+    /// can predate queued input or an unverified edit.
+    fn compact(&mut self, force: bool) -> Result<Option<Rollback>, Cancelled> {
         let mut opts = compaction::settings(&self.cfg);
         let enabled = truthy(opts.get("enabled"));
         let before = self.context_tokens();
@@ -1821,12 +1833,12 @@ because waiting does not start a server"),
         }
         let limit = compaction::threshold(&self.cfg, &opts);
         if !force && limit.map(|l| before <= l).unwrap_or(true) {
-            return Ok(false);
+            return Ok(None);
         }
         let keep = opts.get("keep_recent_tokens").and_then(Value::as_i64).unwrap_or(20000);
-        let Some(prepared) = compaction::prepare(&self.items, keep) else { return Ok(false) };
+        let Some(prepared) = compaction::prepare(&self.items, keep) else { return Ok(None) };
         self.check_cancel()?;
-        let original = self.items.clone();
+        let (original, was_pending) = (self.items.clone(), self.edited_pending);
         let original_cfg = self.cfg.clone();
         let (last_context, context_est) = (self.meta.get("last_context_tokens").cloned(), self.context_est);
         let original_sha = self.transcript_sha.clone();
@@ -1940,19 +1952,24 @@ because waiting does not start a server"),
             Err(e) => {
                 // Keep the error out of model context; the person's original history remains authoritative.
                 self.compaction_event("compaction_failed", json!({"error": e}));
-                return Ok(false);
+                return Ok(None);
             }
         };
         self.check_cancel()?;
+        let mut kept = prepared.kept;
+        if self.provider.name() == providers::ANTHROPIC {
+            // Thinking is bound to the old prefix. The archive and a rollback keep it.
+            self.provider.strip_reasoning(&mut kept);
+        }
         let mut replacement = vec![self.provider.user(&[json!({"type": "input_text",
             "text": format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX)})])];
-        replacement.extend(prepared.kept.iter().cloned());
+        replacement.extend(kept);
         if summary.is_empty()
             || compaction::estimate(&Value::Array(replacement.clone()))
                 >= compaction::estimate(&Value::Array(original.clone()))
         {
             self.compaction_event("compaction_failed", json!({"error": "the summary would not reduce the context"}));
-            return Ok(false);
+            return Ok(None);
         }
         // A concurrent transcript edit must win over the summary of the old version.
         self.load_transcript_if_edited("before the call");
@@ -1961,7 +1978,7 @@ because waiting does not start a server"),
                 "compaction_failed",
                 json!({"error": "the transcript changed while summarizing; kept the edit"}),
             );
-            return Ok(false);
+            return Ok(None);
         }
         let turn = ival(&self.meta, "turn");
         let archive =
@@ -1982,7 +1999,7 @@ because waiting does not start a server"),
             "old_items": original.len(), "new_items": new_items, "archive": archive.to_string_lossy(),
                 "reason": reason, "fallback": !enabled}),
         );
-        Ok(true)
+        Ok(Some(Rollback { items: original, edited_pending: was_pending }))
     }
 
     // ---- tools ------------------------------------------------------------------------------------------------- //
@@ -2438,7 +2455,8 @@ because waiting does not start a server"),
         } else {
             None
         };
-        let mut overflow_compacted = false;
+        // Set from a summary until the service has accepted a request with it: no second summary is paid for meanwhile.
+        let mut rollback: Option<Rollback> = None;
         loop {
             let max_turns =
                 self.cfg.get("max_turns").and_then(Value::as_i64).filter(|n| *n != 0).unwrap_or(1_000_000_000);
@@ -2462,14 +2480,18 @@ because waiting does not start a server"),
             for (text, images) in self.shared.take_pending() {
                 let mut parts = vec![json!({"type": "input_text", "text": text})];
                 parts.extend(images.iter().cloned());
-                self.items.push(self.provider.user(&parts));
+                let message = self.provider.user(&parts);
+                if let Some(before) = &mut rollback {
+                    before.items.push(message.clone()); // it arrived while the forced summary was running
+                }
+                self.items.push(message);
                 self.journal("user", json!({"text": text, "queued": true, "images": images.len()}));
                 self.observe("delivered", json!({"text": text, "images": images}));
             }
             let turn = ival(&self.meta, "turn") + 1;
             self.meta.insert("turn".into(), json!(turn));
-            if !overflow_compacted {
-                self.compact_context(false)?;
+            if rollback.is_none() {
+                rollback = self.compact(false)?;
             }
             if let Some(reason) = self.budget_stop() {
                 return Ok(("stopped_max_cost".into(), reason));
@@ -2501,11 +2523,33 @@ because waiting does not start a server"),
                         return Ok(("error".into(), self.failure_text(&exc)));
                     }
                     if exc.overflow() {
-                        if !overflow_compacted && self.compact_context(true)? {
-                            overflow_compacted = true;
-                            continue;
+                        if rollback.is_none() {
+                            rollback = self.compact(true)?;
+                            if rollback.is_some() {
+                                continue;
+                            }
                         }
                         return Ok(("context_full".into(), self.context_full()));
+                    }
+                    if exc.rejects_transcript_edit() {
+                        if let Some(before) = rollback.take() {
+                            // Retrying the restored, over-threshold history would pay for the same summary again.
+                            self.items = before.items;
+                            self.edited_pending = before.edited_pending;
+                            self.context_est = Some(self.context_tokens());
+                            let body = util::clip(&exc.body, 1500);
+                            self.journal("transcript_revert", json!({"reason": "compaction", "error": body}));
+                            self.save_transcript(true)?;
+                            self.save_meta();
+                            return Ok((
+                                "error".into(),
+                                format!(
+                                    "The service rejected the compacted conversation. Restored the original and \
+                                     stopped to avoid repeated summary charges. {}",
+                                    self.failure_text(&exc)
+                                ),
+                            ));
+                        }
                     }
                     if self.edited_pending
                         && exc.rejects_transcript_edit()
@@ -2592,7 +2636,7 @@ because waiting does not start a server"),
             };
             self.edited_pending = false; // the API accepted what we sent
             self.account(&resp);
-            overflow_compacted = false;
+            rollback = None;
             if let Some(mut cp) = checkpoint {
                 cp["tokens"] = json!(ival(&self.meta, "last_context_tokens"));
                 self.meta.insert("compaction_usage".into(), cp);

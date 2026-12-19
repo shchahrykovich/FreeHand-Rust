@@ -668,6 +668,147 @@ fn a_summary_in_two_parts_stops_when_the_first_part_used_up_the_budget() {
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }
 
+fn compaction_archives(root: &Path) -> Vec<Value> {
+    let files = std::fs::read_dir(root.join("log/outputs")).unwrap().map(|e| e.unwrap().path());
+    files
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("compaction-"))
+        .map(|p| serde_json::from_str::<Value>(&std::fs::read_to_string(p).unwrap()).unwrap()["items"].clone())
+        .collect()
+}
+
+#[test]
+fn claude_goes_on_after_a_summary_without_the_thinking_of_the_old_history() {
+    // Upstream #717: thinking is signed for the history before it, which the summary has replaced.
+    let say = |text: &str| anthropic_reply(&[json!({"type": "text", "text": text})], "end_turn");
+    let fake = serve(vec![say("checkpoint"), say("task so far"), say("finished")]);
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic", "api_base": fake.base,
+        "compaction": {"enabled": true, "threshold_tokens": 1000, "keep_recent_tokens": 100}});
+    let (_tmp, root) = session(&fake, config, "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    let progress = json!({"type": "text", "text": "progress"});
+    let original = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "x".repeat(8000)}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "old answer"}]}),
+        json!({"role": "user", "content": [{"type": "text", "text": "go on"}]}),
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "recent", "signature": "old-signature"},
+            {"type": "redacted_thinking", "data": "old-redaction"}, progress, bash_use(1, "true")]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1",
+            "content": "output".repeat(200)}]}),
+    ];
+    a.items = original.clone();
+    a.save_transcript(true).unwrap();
+    assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "finished".to_string()));
+    let reqs = fake.requests.lock().unwrap().clone();
+    let sent = reqs.last().unwrap().body["messages"].to_string();
+    assert!(sent.contains("checkpoint") && sent.contains("progress"));
+    assert!(!sent.contains("old-signature") && !sent.contains("old-redaction"), "{sent}");
+    assert_eq!(a.items[1]["content"], json!([progress, bash_use(1, "true")]));
+    assert_eq!(a.items[2], original[4]);
+    assert_eq!(compaction_archives(&root), [json!(original)], "the archive keeps everything");
+}
+
+#[test]
+fn a_rejected_summary_restores_the_history_and_stops_before_paying_again() {
+    let refused = || Reply::Status(400, r#"{"error": {"message": "messages.1.content: invalid type"}}"#.into());
+    let too_long = || Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into());
+    for mode in ["threshold", "fallback", "overflow"] {
+        let mut script = vec![responses_text("checkpoint"), refused(), responses_text("checkpoint"), refused()];
+        if mode == "overflow" {
+            script.insert(0, too_long());
+        }
+        let calls = script.len() - 2;
+        let fake = serve(script);
+        let mut opts = json!({"enabled": mode == "threshold", "keep_recent_tokens": 1500});
+        if mode == "threshold" {
+            opts["threshold_tokens"] = json!(1000);
+        }
+        let (_tmp, root, mut a) = long_conversation(&fake, opts);
+        a.cfg.insert("max_turns".into(), json!(4));
+        if mode == "fallback" {
+            a.cfg.insert("context_window".into(), json!(a.context_tokens() + 1000));
+        }
+        a.save_transcript(true).unwrap();
+        let mut expected = a.items.clone();
+        expected.push(json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "first follow-up"}]}));
+        a.shared.queue_message("first follow-up", vec![]);
+        if mode == "overflow" {
+            expected.push(json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "during the summary"}]}));
+            let shared = a.shared.clone();
+            a.observer = Some(Box::new(move |kind, _| {
+                if kind == "compaction_start" {
+                    shared.queue_message("during the summary", vec![]);
+                }
+            }));
+        }
+        let (status, why) = a.run_turn(true).unwrap();
+        assert_eq!(fake.requests.lock().unwrap().len(), calls, "{mode}: {why}");
+        assert_eq!(status, "error", "{mode}");
+        assert_eq!(
+            why,
+            "The service rejected the compacted conversation. Restored the original and stopped to avoid repeated \
+             summary charges. 127.0.0.1 answered HTTP 400: messages.1.content: invalid type.",
+            "{mode}"
+        );
+        assert_eq!(a.items, expected, "{mode}");
+        assert_eq!(transcript(&root), expected, "{mode}");
+        assert!(!a.edited_pending);
+        assert_eq!(a.meta["model_calls"], 1);
+        assert!(a.meta["cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(compaction_archives(&root).len(), 1);
+        let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+        let mut events = journal.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+        assert_eq!(events.find(|e| e["kind"] == "transcript_revert").unwrap()["reason"], "compaction");
+        let mut resumed = agent(&root);
+        assert!(resumed.start().unwrap());
+        assert!(resumed.items == expected && !resumed.edited_pending, "{mode}");
+    }
+}
+
+#[test]
+fn a_rejected_summary_does_not_make_an_unverified_edit_the_last_good_transcript() {
+    let refused = Reply::Status(422, r#"{"error": {"message": "messages.1.content: invalid type"}}"#.into());
+    let fake = serve(vec![responses_text("checkpoint"), refused]);
+    let opts = json!({"enabled": true, "threshold_tokens": 1000, "keep_recent_tokens": 1500});
+    let (_tmp, root, mut a) = long_conversation(&fake, opts);
+    a.save_transcript(true).unwrap();
+    let accepted = a.items.clone();
+    let mut edited = accepted.clone();
+    edited.push(json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "unverified edit"}]}));
+    std::fs::write(root.join("transcript.json"), json!({"items": edited}).to_string()).unwrap();
+    assert_eq!(a.run_turn(false).unwrap().0, "error");
+    assert!(a.edited_pending);
+    assert_eq!(transcript(&root)[..edited.len()], edited);
+    let good = std::fs::read_to_string(root.join(".state/transcript.last_good.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&good).unwrap()["items"], json!(accepted));
+}
+
+#[test]
+fn an_accepted_request_allows_the_next_summary() {
+    let fake = serve(vec![
+        responses_text("checkpoint"),
+        responses_call("call_1", "true"),
+        responses_text("checkpoint"),
+        responses_text("finished"),
+    ]);
+    let opts = json!({"enabled": true, "threshold_tokens": 1000, "keep_recent_tokens": 1500});
+    let (_tmp, _root, mut a) = long_conversation(&fake, opts);
+    let shared = a.shared.clone();
+    a.observer = Some(Box::new(move |kind, _| {
+        if kind == "tool_start" {
+            shared.queue_message(&format!("next request {}", "z".repeat(6000)), vec![]);
+        }
+    }));
+    assert_eq!(a.run_turn(false).unwrap(), ("done".to_string(), "finished".to_string()));
+    let summaries: Vec<bool> =
+        fake.requests.lock().unwrap().iter().map(|r| r.body["tools"].as_array().is_none_or(Vec::is_empty)).collect();
+    assert_eq!(summaries, [true, false, true, false]);
+}
+
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
 
 #[test]
