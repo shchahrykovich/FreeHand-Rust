@@ -632,6 +632,18 @@ impl Charge {
     }
 }
 
+/// The items of a transcript file: {"items": [...]} or the list itself.
+fn transcript_items(raw: &[u8]) -> Result<Vec<Value>, String> {
+    let items = match serde_json::from_slice(raw).map_err(|e| e.to_string())? {
+        Value::Object(mut m) => m.remove("items").ok_or("'items'")?,
+        other => other,
+    };
+    match items {
+        Value::Array(a) if a.iter().all(Value::is_object) => Ok(a),
+        _ => Err("expected {\"items\": [ {...}, ... ]}".into()),
+    }
+}
+
 fn ival(m: &Map<String, Value>, k: &str) -> i64 {
     m.get(k).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(0)
 }
@@ -1036,18 +1048,7 @@ each got an error result. Re-run them if still needed."
             return;
         }
         let tail: Vec<Value> = self.items.get(self.saved_len..).map(<[Value]>::to_vec).unwrap_or_default();
-        let parsed: Result<Vec<Value>, String> = (|| {
-            let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-            let items = match data {
-                Value::Object(m) => m.get("items").cloned().ok_or("'items'")?,
-                other => other,
-            };
-            match items {
-                Value::Array(a) if a.iter().all(Value::is_object) => Ok(a),
-                _ => Err("expected {\"items\": [ {...}, ... ]}".into()),
-            }
-        })();
-        let items = match parsed {
+        let items = match transcript_items(&raw) {
             Ok(i) => i,
             Err(e) => {
                 self.notes.push(format!(
@@ -1125,43 +1126,71 @@ each got an error result. Re-run them if still needed."
         let _ = util::write_json(&self.state_dir.join("meta.json"), &Value::Object(self.meta.clone()));
     }
 
-    /// Resume after a restart. Returns true when a previous state existed. Metadata that cannot be read, or a broken
-    /// transcript without a good copy, is an error: starting afresh would write over the session.
+    /// The last turn this session's files know of. A crash can leave an output on disk before the corresponding
+    /// journal entry or counter update.
+    fn recover_turn(&self) -> std::io::Result<i64> {
+        static NAME: OnceLock<Regex> = OnceLock::new();
+        let name = regex(&NAME, r"^t([0-9]+)_c[0-9]+\.txt$");
+        let mut last = 0;
+        for entry in std::fs::read_dir(&self.out_dir)? {
+            let file = entry?.file_name();
+            let turn = name.captures(&file.to_string_lossy()).and_then(|c| c[1].parse().ok());
+            last = last.max(turn.unwrap_or(0));
+        }
+        let journal = match std::fs::read(self.log_dir.join("journal.jsonl")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(last),
+            other => other?,
+        };
+        for line in journal.split(|b| *b == b'\n') {
+            // The last write may have been interrupted.
+            let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
+            last = last.max(record.get("turn").and_then(Value::as_i64).unwrap_or(0));
+        }
+        Ok(last)
+    }
+
+    /// Resume after a restart. Returns true when a previous state existed: counters or a conversation, since a crash
+    /// can leave either without the other. Files that cannot be read, or a broken transcript without a good copy, are
+    /// an error: starting afresh would write over the session.
     pub fn load_state(&mut self) -> Result<bool, String> {
+        let cannot = |path: &Path, e: std::io::Error| format!("cannot read {}: {e}", path.display());
+        let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
         let path = self.state_dir.join("meta.json");
         let meta = match util::read_json(&path) {
-            Ok(Value::Object(m)) if !m.is_empty() => m,
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("cannot read {}: {e}", path.display()));
-            }
-            _ => return Ok(false),
+            Ok(Value::Object(m)) => m,
+            Err(e) if !missing(&e) => return Err(cannot(&path, e)),
+            _ => Map::new(),
         };
-        self.meta.extend(meta);
-        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
-        let p = self.h.join("transcript.json");
-        if let Ok(raw) = std::fs::read(&p) {
-            let items = serde_json::from_slice::<Value>(&raw)
-                .ok()
-                .and_then(|d| d.get("items").and_then(Value::as_array).cloned());
-            match items {
-                Some(items) => {
-                    self.items = items;
-                    self.transcript_sha = sha_hex(&raw);
-                }
-                None => {
-                    let path = self.state_dir.join("transcript.last_good.json");
-                    let good = util::read_json(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                    self.items = good
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .ok_or_else(|| format!("transcript.json and {} hold no transcript", path.display()))?;
-                    self.transcript_sha = String::new();
-                }
-            }
-            self.saved_len = self.items.len();
+        self.meta.extend(meta.clone());
+        if !meta.get("turn").and_then(Value::as_i64).is_some_and(|t| t >= 0) {
+            let turn = self.recover_turn().map_err(|e| cannot(&self.log_dir, e))?;
+            self.meta.insert("turn".into(), json!(turn));
         }
-        Ok(true)
+        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
+        let path = self.h.join("transcript.json");
+        let raw = match std::fs::read(&path) {
+            Err(e) if missing(&e) => return Ok(!meta.is_empty()),
+            other => other.map_err(|e| cannot(&path, e))?,
+        };
+        match transcript_items(&raw) {
+            Ok(items) => {
+                self.items = items;
+                self.transcript_sha = sha_hex(&raw);
+            }
+            Err(_) => {
+                let path = self.state_dir.join("transcript.last_good.json");
+                let good = std::fs::read(&path).map_err(|e| cannot(&path, e))?;
+                self.items = transcript_items(&good)
+                    .map_err(|e| format!("transcript.json and {} hold no transcript: {e}", path.display()))?;
+                self.transcript_sha = String::new();
+            }
+        }
+        self.saved_len = self.items.len();
+        // A crash can leave the conversation on disk before its counters. Missing spend is not zero spend.
+        if !self.items.is_empty() && !meta.contains_key("cost_usd") {
+            self.meta.insert("cost_known".into(), json!(false));
+        }
+        Ok(!meta.is_empty() || !self.items.is_empty())
     }
 
     // ---- model ------------------------------------------------------------------------------------------------- //
