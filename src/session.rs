@@ -1113,13 +1113,30 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
     Ok(new)
 }
 
+/// Keep a session idle until its directory has moved or been removed: the lock is held until it is dropped. Refused
+/// while a turn runs in the session elsewhere.
+pub fn locked(d: &Path) -> Result<FileLock, String> {
+    let state = d.join(".state");
+    let lock = state.join("session.lock");
+    // The lock is created only inside the session folder itself, not where a link leads.
+    for folder in [d, &state] {
+        if std::fs::symlink_metadata(folder).is_ok_and(|m| !m.is_dir()) {
+            return Err(format!("{} is a link or not a directory", folder.display()));
+        }
+    }
+    if lock.is_symlink() {
+        return Err(format!("{} is a link", lock.display()));
+    }
+    // Taken even when no turn has made the lock file yet (a session that never ran).
+    FileLock::try_exclusive(&lock)
+        .map_err(|e| e.to_string())?
+        .ok_or("the model is working in that session in another Freehand; stop it there first".into())
+}
+
 /// Take a session out of every list by moving it to trash/ under Freehand's home: not deleted, so a mistake can be
 /// undone by moving it back. Refused while a turn runs in it elsewhere.
 pub fn trash(d: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(d.join(".state")).map_err(|e| e.to_string())?;
-    let _lock = FileLock::try_exclusive(&d.join(".state/session.lock"))
-        .map_err(|e| e.to_string())?
-        .ok_or("the model is working in that session in another Freehand; stop it there first")?;
+    let _lock = locked(d)?;
     let name = d.file_name().unwrap().to_string_lossy().into_owned();
     let mut target = auth::home().join("trash").join(&name);
     std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;

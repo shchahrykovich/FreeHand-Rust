@@ -330,24 +330,75 @@ fn deleting_a_session_never_follows_a_link_out_of_the_home() {
     std::fs::create_dir_all(&sessions).unwrap();
     std::fs::create_dir_all(&trace).unwrap();
 
-    // a session folder that is itself a link, and its trace folder too
+    // a session folder that is itself a link is refused (upstream 9f33bc6): its lock would be made outside
     symlink(keep("linked"), sessions.join("20260101-000000-aaaa")).unwrap();
-    symlink(keep("linked-trace"), trace.join("20260101-000000-aaaa")).unwrap();
     let out = rm("20260101-000000-aaaa");
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(std::fs::symlink_metadata(sessions.join("20260101-000000-aaaa")).is_err(), "the link is gone");
-    assert!(std::fs::symlink_metadata(trace.join("20260101-000000-aaaa")).is_err(), "the trace link is gone");
-    assert!(outside.path().join("linked/keep.txt").is_file());
-    assert!(outside.path().join("linked-trace/keep.txt").is_file());
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("is a link or not a directory"), "{said}");
+    assert!(sessions.join("20260101-000000-aaaa").is_symlink());
+    let files: Vec<_> = std::fs::read_dir(outside.path().join("linked")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(files, [outside.path().join("linked/keep.txt")]);
 
     // a real session folder that holds a link to a folder outside
     let real = sessions.join("20260101-000000-bbbb");
     std::fs::create_dir_all(&real).unwrap();
     symlink(keep("inner"), real.join("log")).unwrap();
+    symlink(keep("linked-trace"), trace.join("20260101-000000-bbbb")).unwrap();
     let out = rm("20260101-000000-bbbb");
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(!real.exists());
+    assert!(!trace.join("20260101-000000-bbbb").is_symlink(), "the trace link is gone");
+    assert!(outside.path().join("linked-trace/keep.txt").is_file());
     assert!(outside.path().join("inner/keep.txt").is_file());
+}
+
+/// A session in `home` that never ran, with a call trace: (session folder, trace folder).
+fn idle_session(home: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let (d, trace) = (home.join("sessions").join(id), home.join("trace").join(id));
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::create_dir_all(&trace).unwrap();
+    std::fs::write(d.join("session.json"), json!({"id": id, "title": "kept"}).to_string()).unwrap();
+    std::fs::write(trace.join("requests.jsonl"), "{}\n").unwrap();
+    (d, trace)
+}
+
+#[test]
+fn deleting_a_session_that_runs_elsewhere_is_refused() {
+    // Upstream #496: the folder and the trace were removed under the running turn.
+    let home = tempfile::tempdir().unwrap();
+    let (d, trace) = idle_session(home.path(), "20260101-000000-cccc");
+    let rm = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .args(["sessions", "rm", "20260101-000000-cccc", "-y"])
+            .env("FREEHAND_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let lock = freehand::util::FileLock::try_exclusive(&d.join(".state/session.lock")).unwrap().unwrap();
+    let out = rm();
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("the model is working in that session in another Freehand"), "{said}");
+    assert!(d.join("session.json").is_file() && trace.join("requests.jsonl").is_file());
+    drop(lock);
+    assert_eq!(rm().status.code(), Some(0));
+    assert!(!d.exists() && !trace.exists());
+}
+
+#[test]
+fn deleting_a_session_without_an_answer_keeps_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (d, trace) = idle_session(home.path(), "20260101-000000-dddd");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+        .args(["sessions", "rm", "20260101-000000-dddd"])
+        .env("FREEHAND_HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "No answer; nothing was deleted (use -y).\n");
+    assert!(d.is_dir() && trace.is_dir());
 }
 
 #[cfg(feature = "gui")]

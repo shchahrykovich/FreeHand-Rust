@@ -1052,16 +1052,23 @@ fn cmd_sessions(action: &str, id: Option<String>, all: bool, limit: usize, outpu
             print!("Delete session {} ({title})? [y/N] ", d.file_name().unwrap().to_string_lossy());
             let _ = std::io::stdout().flush();
             let mut answer = String::new();
-            let _ = std::io::stdin().lock().read_line(&mut answer);
+            if matches!(std::io::stdin().lock().read_line(&mut answer), Ok(0) | Err(_)) {
+                eprintln!("No answer; nothing was deleted (use -y).");
+                return 1;
+            }
             if answer.trim().to_lowercase() != "y" {
                 return 1;
             }
         }
-        if let Err(e) = std::fs::remove_dir_all(&d) {
+        let removed = session::locked(&d).and_then(|_lock| {
+            std::fs::remove_dir_all(&d).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(calltrace::trace_dir(&d));
+            Ok(())
+        });
+        if let Err(e) = removed {
             eprintln!("{e}");
             return 1;
         }
-        let _ = std::fs::remove_dir_all(calltrace::trace_dir(&d));
         println!("Deleted {}", d.file_name().unwrap().to_string_lossy());
         return 0;
     }
