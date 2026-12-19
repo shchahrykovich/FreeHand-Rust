@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `3a712af82a5a0f3f7097563b7dceae0489e2ed9e` (2026-12-17, version 0.1.5) |
+| Ported from commit | `9f33bc6467c34a714a92f4be508fb8e988a302a3` (2026-12-18, version 0.1.5) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 3a712af..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 3a712af Upstream -- src/freehand/runtime`
+2. `git log --oneline 9f33bc6..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 9f33bc6 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -53,7 +53,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Python `session.info`, `all_sessions`, `Agent.start` on a Rust session | title, turn count and items read correctly |
 | `freehand sessions export` (Rust) and `session.export_markdown` (Python) | identical Markdown |
 | `freehand trace --verify`, Python and Rust, on a Rust session | 2 of 2 requests rebuild exactly as sent |
-| `tool_specs("root")` and `DEFAULT_CONFIG` | equal to Python (run `cargo run -q --example dump_specs`, see AGENTS.md) |
+| `tool_specs("root")`, interactive and headless, and `DEFAULT_CONFIG` | equal to Python (run `cargo run -q --example dump_specs`, see AGENTS.md) |
 
 ## File map
 
@@ -78,7 +78,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `src/freehand/prompt.md` | [src/prompt.md](src/prompt.md) (the same text) |
 | `src/freehand/web/app.js`, `app.css` (the look, the sidebar, the conversation, the composer), `server.py` (project list, pin, archive) | [src/gui/](src/gui): `mod.rs` (window, sidebar, dialogs, settings), `view.rs` (conversation, composer, model menu), `md.rs` (Markdown), `theme.rs`, `icons.rs`, `store.rs` (project list), `models.rs` (model names and icons), `jobs.rs` (`login`/`models` in a child process); [src/chat.rs](src/chat.rs) (one conversation on a thread) |
 | `src/freehand/modelicons.py`, `model-icons.json`, `web/assets/logo-*.svg`, `welcome-tagline.svg` | `icon_for` in [src/gui/models.rs](src/gui/models.rs); [assets/](assets) (copied) |
-| `src/freehand/safepath.py` (removal that never follows a link) | `std::fs::remove_dir_all` in `freehand sessions rm` ([src/cli.rs](src/cli.rs)) already removes a link itself and follows none inside the tree; the rest of `safepath` serves undo, `gc` and the workbench, which are not ported |
+| `src/freehand/safepath.py` (removal that never follows a link) | `std::fs::remove_dir_all` in `freehand sessions rm` ([src/cli.rs](src/cli.rs)) already removes a link itself and follows none inside the tree; `session::locked` ([src/session.rs](src/session.rs)) refuses a session folder that is itself a link; the rest of `safepath` serves undo, `gc` and the workbench, which are not ported |
 | `tests/fakes.py`, `tests/fake_providers.py` | [tests/common/mod.rs](tests/common/mod.rs) (fake HTTP server) |
 
 ## What is ported
