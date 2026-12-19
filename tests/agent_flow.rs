@@ -590,6 +590,84 @@ fn the_fallback_summarizes_once_on_overflow_then_retries() {
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn unknown_spending_stops_a_session_with_a_budget_and_still_does_after_a_restart() {
+    // Upstream #585: a call without a price counted as free.
+    for summary in [false, true] {
+        let first = if summary { responses_text("summary") } else { responses_call("call_1", "true") };
+        let fake = serve(vec![first, responses_text("unexpected"), responses_text("unexpected")]);
+        let opts = json!({"enabled": summary, "threshold_tokens": 1000, "keep_recent_tokens": 1500});
+        let (_tmp, root, mut a) = long_conversation(&fake, opts);
+        a.cfg.insert("model".into(), json!("a-model-without-a-price"));
+        a.cfg.insert("max_cost_usd".into(), json!(1));
+        let (status, why) = a.run_turn(true).unwrap();
+        assert_eq!(status, "stopped_max_cost");
+        assert_eq!(
+            why,
+            "Cannot enforce max_cost_usd=1: past spending is unknown. Start a new session with known pricing \
+             (pricing_per_token) and a remaining budget. Setting prices now cannot recover past costs."
+        );
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+        a.save_meta();
+        let mut resumed = agent(&root);
+        assert!(resumed.start().unwrap());
+        resumed.cfg.insert("max_cost_usd".into(), json!(1));
+        resumed.cfg.insert("pricing_per_token".into(), json!({"input": 0.00001, "output": 0.00002}));
+        assert_eq!(resumed.run_turn(true).unwrap().0, "stopped_max_cost");
+        assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn unknown_spending_without_a_budget_does_not_stop_the_session() {
+    let fake = serve(vec![responses_call("call_1", "true"), responses_text("done")]);
+    let (_tmp, root) = session(&fake, json!({"model": "a-model-without-a-price"}), "t");
+    let mut a = agent(&root);
+    assert_eq!(a.run().unwrap(), 0);
+    assert_eq!(a.meta["finish_summary"], "done");
+    assert_eq!(a.meta["cost_known"], false);
+}
+
+#[test]
+fn a_budget_of_zero_allows_no_request_at_all() {
+    let fake = serve(vec![responses_text("unexpected")]);
+    let opts = json!({"enabled": true, "threshold_tokens": 1000, "keep_recent_tokens": 1500});
+    let (_tmp, _root, mut a) = long_conversation(&fake, opts);
+    a.cfg.insert("max_cost_usd".into(), json!(0));
+    let stopped = ("stopped_max_cost".to_string(), "max_cost_usd=0 reached".to_string());
+    assert_eq!(a.run_turn(true).unwrap(), stopped);
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_summary_in_two_parts_stops_when_the_first_part_used_up_the_budget() {
+    let fake = serve(vec![responses_text("updated history"), responses_text("task checkpoint")]);
+    let opts = json!({"enabled": true, "threshold_tokens": 1000, "keep_recent_tokens": 1000});
+    let (_tmp, _root, mut a) = long_conversation(&fake, opts);
+    let output = |id: &str, text: &str, n: usize| {
+        [
+            json!({"type": "function_call", "call_id": id, "name": "bash", "arguments": "{\"command\": \"cat log\"}"}),
+            json!({"type": "function_call_output", "call_id": id, "output": text.repeat(n)}),
+        ]
+    };
+    // one long task of the person: its early part is summarized beside the older history
+    a.items.truncate(2);
+    a.items.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now this"}]}));
+    a.items.extend(output("c1", "a", 14000));
+    a.items.extend(output("c2", "b", 1200));
+    let original = a.items.clone();
+    a.cfg.insert("max_cost_usd".into(), json!(0.00001));
+    assert_eq!(a.run_turn(true).unwrap().0, "stopped_max_cost");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(a.items, original);
+    // without a budget it takes both
+    let fake = serve(vec![responses_text("updated history"), responses_text("task checkpoint")]);
+    a.cfg.insert("api_base".into(), json!(format!("{}/v1", fake.base)));
+    a.cfg.insert("max_cost_usd".into(), Value::Null);
+    assert!(a.compact_context(false).unwrap());
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}
+
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
 
 #[test]

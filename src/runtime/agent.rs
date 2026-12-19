@@ -1749,6 +1749,23 @@ because waiting does not start a server"),
         );
     }
 
+    /// Why the next request would go over the session's budget, checked before each one. Unknown past spending is not
+    /// taken for zero.
+    fn budget_stop(&self) -> Option<String> {
+        let limit = self.cfg.get("max_cost_usd").filter(|l| !l.is_null())?;
+        let shown = pyjson::dumps(limit);
+        if !self.meta.get("cost_known").is_none_or(|v| truthy(Some(v))) {
+            return Some(format!(
+                "Cannot enforce max_cost_usd={shown}: past spending is unknown. Start a new session with known pricing \
+                 (pricing_per_token) and a remaining budget. Setting prices now cannot recover past costs."
+            ));
+        }
+        let Some(amount) = limit.as_f64().or_else(|| limit.as_str().and_then(|s| s.trim().parse().ok())) else {
+            return Some(format!("Cannot enforce max_cost_usd={shown}: it is not a number"));
+        };
+        (fval(&self.meta, "cost_usd") >= amount).then(|| format!("max_cost_usd={shown} reached"))
+    }
+
     fn compaction_event(&mut self, kind: &str, fields: Value) {
         self.journal(kind, fields.clone());
         self.observe(kind, fields);
@@ -1800,6 +1817,10 @@ because waiting does not start a server"),
             for (messages, previous, split) in tasks {
                 if messages.is_empty() && previous.is_empty() {
                     continue;
+                }
+                // A split summary can have spent the budget on its first part.
+                if let Some(stop) = self.budget_stop() {
+                    return Err(stop);
                 }
                 let content = compaction::prompt(&messages, self.provider.name(), &previous, split);
                 let items = vec![self.provider.user(&[json!({"type": "input_text", "text": content})])];
@@ -2398,14 +2419,8 @@ because waiting does not start a server"),
                     format!("max_turns={} reached", pyjson::dumps(self.cfg.get("max_turns").unwrap_or(&Value::Null))),
                 ));
             }
-            let max_cost = self.cfg.get("max_cost_usd").and_then(Value::as_f64).filter(|c| *c != 0.0);
-            if let Some(mc) = max_cost {
-                if fval(&self.meta, "cost_usd") >= mc {
-                    return Ok((
-                        "stopped_max_cost".into(),
-                        format!("max_cost_usd={} reached", pyjson::dumps(&self.cfg["max_cost_usd"])),
-                    ));
-                }
+            if let Some(reason) = self.budget_stop() {
+                return Ok(("stopped_max_cost".into(), reason));
             }
             self.check_cancel()?;
             self.load_transcript_if_edited("before the call");
@@ -2427,13 +2442,8 @@ because waiting does not start a server"),
             if !overflow_compacted {
                 self.compact_context(false)?;
             }
-            if let Some(mc) = max_cost {
-                if fval(&self.meta, "cost_usd") >= mc {
-                    return Ok((
-                        "stopped_max_cost".into(),
-                        format!("max_cost_usd={} reached", pyjson::dumps(&self.cfg["max_cost_usd"])),
-                    ));
-                }
+            if let Some(reason) = self.budget_stop() {
+                return Ok(("stopped_max_cost".into(), reason));
             }
             if let Some(p) = progress.as_mut() {
                 if let Some(note) = p.note() {
