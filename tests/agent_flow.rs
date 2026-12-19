@@ -641,6 +641,23 @@ fn a_schema_error_that_names_image_url_is_not_a_rejected_image() {
     assert!(journal_kinds(&root).contains(&"image_strip".to_string()));
 }
 
+#[test]
+fn a_stream_that_rejects_an_image_is_recovered_and_the_session_stays_usable() {
+    // Upstream #793: "Could not process image" inside an HTTP 200 stream was retried with the same image.
+    let refusal = json!({"error": {"type": "invalid_request_error", "message": "Could not process image"}});
+    let fake = serve(vec![Reply::Sse(sse(&[refusal])), chat_text("accepted"), chat_text("again")]);
+    let (_tmp, root) = session(&fake, json!({"model": "some-model", "provider": "openai-chat"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    let image = json!({"type": "input_image", "image_url": IMAGE});
+    assert_eq!(a.submit("keep this text", vec![image], true).unwrap(), ("replied".to_string(), "accepted".to_string()));
+    assert_eq!(agent(&root).run().unwrap(), 0);
+    let sent: Vec<String> = fake.requests.lock().unwrap().iter().map(|r| r.body["messages"].to_string()).collect();
+    let with_image: Vec<bool> = sent.iter().map(|m| m.contains("image_url")).collect();
+    assert_eq!(with_image, [true, false, false]);
+    assert!(sent.iter().all(|m| m.contains("keep this text")));
+}
+
 const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
 const COMMENT: &str = ": keep-alive\n\n";
 

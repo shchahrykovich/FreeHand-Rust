@@ -30,6 +30,47 @@ fn os_reason(e: io::Error) -> Reason {
     }
 }
 
+fn find(data: &[u8], what: &[u8], from: usize) -> Option<usize> {
+    data.get(from..)?.windows(what.len()).position(|w| w == what).map(|at| from + at)
+}
+
+/// Chunk boundaries and checksums, without decompressing untrusted pixel data.
+fn complete_png(data: &[u8]) -> bool {
+    if data.get(8..16) != Some(b"\0\0\0\x0dIHDR") {
+        return false;
+    }
+    let number = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().expect("four bytes")));
+    let (mut pos, mut has_pixels) = (8, false);
+    while let Some(size) = number(pos) {
+        let end = pos + 8 + size as usize;
+        let (Some(chunk), Some(sum)) = (data.get(pos + 4..end), number(end)) else { return false };
+        if crc32fast::hash(chunk) != sum {
+            return false;
+        }
+        match &chunk[..4] {
+            b"IDAT" if size > 0 => has_pixels = true,
+            b"IEND" => return has_pixels && size == 0,
+            _ => {}
+        }
+        pos = end + 4;
+    }
+    false
+}
+
+/// A screenshot can have a valid signature while still being written. This checks the framing, not the pixels.
+fn looks_complete(data: &[u8]) -> bool {
+    match image_mime(data) {
+        "image/png" => complete_png(data),
+        "image/jpeg" => find(data, b"\xff\xda", 0).is_some_and(|scan| find(data, b"\xff\xd9", scan + 8).is_some()),
+        "image/gif" => find(data, b"\x2c", 13).is_some_and(|frame| find(data, b"\0;", frame + 11).is_some()),
+        "image/webp" => {
+            let end = 8 + u32::from_le_bytes(data[4..8].try_into().expect("four bytes")) as usize;
+            20 < end && end <= data.len() && matches!(&data[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+        }
+        _ => false,
+    }
+}
+
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>, Reason> {
     // Pipes and devices can block a model call indefinitely; only regular files are attachments.
     if !path.is_file() {
@@ -40,7 +81,7 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>, Reason> {
     if data.len() as u64 > limit {
         return Err("image is too large.".into());
     }
-    if image_mime(&data).is_empty() {
+    if !looks_complete(&data) {
         return Err("not a supported PNG, JPEG, GIF or WEBP image.".into());
     }
     Ok(data)
@@ -304,7 +345,8 @@ pub fn outgoing<'a>(items: &'a [Value], provider: &str, home: &Path) -> Cow<'a, 
 mod tests {
     use super::*;
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x04\x08\x02\0\0\0\x26\x93\x09\x29\
+        \0\0\0\x10IDATx\x9cc\xf8\xcf\xc0\0G\x0c\xc4q\0\xae\x93\x0f\xf1\xd0_#\x9e\0\0\0\0IEND\xaeB`\x82";
 
     #[test]
     fn file_urls_name_files_of_this_machine_only() {

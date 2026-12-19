@@ -343,6 +343,13 @@ fn innermost(message: &str) -> String {
 
 /// Some gateways report image validation as an HTTP 200 stream with an unknown error code.
 pub fn image_input_error(body: &str) -> bool {
+    // A generic processing failure can also be transient. Only an explicit input rejection is permanent.
+    static PROCESS: OnceLock<Regex> = OnceLock::new();
+    if auth::error_code(body).as_deref() == Some("invalid_request_error")
+        && regex(&PROCESS, r"(?i)^could not process (?:the )?image[.!]?$").is_match(&error_detail(body))
+    {
+        return true;
+    }
     static R: OnceLock<Regex> = OnceLock::new();
     regex(
         &R,
@@ -2778,6 +2785,24 @@ mod tests {
             r#"{"error": {"code": "invalid_request_error", "message": "No tool output found for function call c1"}}"#,
         );
         assert!(s.rejects_transcript_edit());
+    }
+
+    #[test]
+    fn only_an_explicit_rejection_of_an_image_is_permanent() {
+        let body = |kind: Option<&str>, message: &str| {
+            let mut error = json!({"message": message});
+            if let Some(k) = kind {
+                error["type"] = json!(k);
+            }
+            json!({"error": error}).to_string()
+        };
+        for message in ["Could not process image", "could not process the image."] {
+            assert!(image_input_error(&body(Some("invalid_request_error"), message)), "{message}");
+            assert!(!image_input_error(&body(None, message)), "it can be a passing failure: {message}");
+        }
+        assert!(!image_input_error(&body(Some("invalid_request_error"), "Could not process image upload quota")));
+        assert!(!image_input_error(&body(None, "image service temporarily unavailable")));
+        assert!(image_input_error(&body(None, "Invalid image: cannot be decoded")));
     }
 
     #[test]

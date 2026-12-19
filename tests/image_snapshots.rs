@@ -7,7 +7,9 @@ use common::*;
 use serde_json::{json, Value};
 use std::path::Path;
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+fn png() -> Vec<u8> {
+    unb64(PNG_B64)
+}
 
 fn b64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
@@ -49,19 +51,19 @@ fn a_snapshot_is_stable_across_edits_restarts_and_same_name_reuse() {
     let fake = serve(vec![chat_text("ok"), chat_text("ok"), chat_text("ok")]);
     let (tmp, root) = session(&fake, chat_config(), "unused");
     let path = tmp.path().join("work/screen shot.png");
-    std::fs::write(&path, PNG).unwrap();
+    std::fs::write(&path, png()).unwrap();
     let uri = url::Url::from_file_path(&path).unwrap().to_string();
     let mut a = agent(&root);
     a.start().unwrap();
     add(&root, &[picture(&uri), picture("screen shot.png")]);
     assert_eq!(a.submit("inspect", vec![], true).unwrap().0, "replied");
     let first = sent_images(&fake.requests.lock().unwrap()[0].body);
-    let expected = json!({"url": format!("data:image/png;base64,{}", b64(PNG)), "detail": "low"});
+    let expected = json!({"url": format!("data:image/png;base64,{}", b64(&png())), "detail": "low"});
     assert_eq!(first, [expected.clone(), expected]);
     assert_eq!(blobs(&root).len(), 1);
     assert!(!raw_transcript(&root).contains("base64"));
 
-    let mut second = PNG.to_vec();
+    let mut second = png();
     second.extend(b"second");
     std::fs::write(&path, &second).unwrap();
     add(&root, &[picture(&path.to_string_lossy())]);
@@ -79,7 +81,7 @@ fn a_snapshot_is_stable_across_edits_restarts_and_same_name_reuse() {
 fn a_missing_or_invalid_image_does_not_remove_its_valid_neighbours() {
     let fake = serve(vec![responses_text("ok")]);
     let (tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
-    std::fs::write(tmp.path().join("work/a.png"), PNG).unwrap();
+    std::fs::write(tmp.path().join("work/a.png"), png()).unwrap();
     std::fs::write(tmp.path().join("work/b.png"), "not an image").unwrap();
     let mut a = agent(&root);
     a.start().unwrap();
@@ -106,7 +108,7 @@ fn a_fork_and_a_provider_switch_replay_the_same_snapshot() {
     setup();
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("plot.png");
-    std::fs::write(&path, PNG).unwrap();
+    std::fs::write(&path, png()).unwrap();
     let fake = serve(vec![]);
     let config = json!({"provider": "openai-chat", "api_base": fake.base, "model": "demo"});
     let d = freehand::session::create(Some(work.path()), true, config.as_object().unwrap(), true).unwrap();
@@ -123,7 +125,7 @@ fn a_fork_and_a_provider_switch_replay_the_same_snapshot() {
     for target in ["openai-responses", "anthropic", "openai-chat"] {
         other.switch_api("demo", target, serde_json::Map::new()).unwrap();
         let wire = freehand::runtime::imagefiles::outgoing(&other.items, target, &branch);
-        assert!(json!(wire).to_string().contains(&b64(PNG)), "{target}: {wire:?}");
+        assert!(json!(wire).to_string().contains(&b64(&png())), "{target}: {wire:?}");
         assert!(!raw_transcript(&branch).contains("base64"), "{target}");
         assert!(raw_transcript(&branch).contains("freehand-image:"), "{target}");
     }
@@ -151,11 +153,11 @@ fn only_explicit_local_attachments_of_the_person_are_read() {
 fn oversize_and_damaged_snapshots_are_not_sent() {
     let fake = serve(vec![chat_text("ok"), chat_text("ok")]);
     let mut config = chat_config();
-    config["image_max_bytes"] = json!(PNG.len());
+    config["image_max_bytes"] = json!(png().len());
     let (tmp, root) = session(&fake, config, "unused");
-    let mut large = PNG.to_vec();
+    let mut large = png();
     large.extend(b"oversize");
-    std::fs::write(tmp.path().join("work/small.png"), PNG).unwrap();
+    std::fs::write(tmp.path().join("work/small.png"), png()).unwrap();
     std::fs::write(tmp.path().join("work/large.png"), &large).unwrap();
     let mut a = agent(&root);
     a.start().unwrap();
@@ -174,13 +176,13 @@ fn an_older_history_is_resolved_before_its_first_request() {
     let fake = serve(vec![chat_text("ok")]);
     let (tmp, root) = session(&fake, chat_config(), "unused");
     let path = tmp.path().join("work/plot #1.png");
-    std::fs::write(&path, PNG).unwrap();
+    std::fs::write(&path, png()).unwrap();
     let uri = url::Url::from_file_path(&path).unwrap().to_string().replace("file:///", "FILE://localhost/");
     add(&root, &[picture(&uri)]);
     agent(&root).save_meta();
     assert_eq!(agent(&root).run().unwrap(), 0);
     let sent = sent_images(&fake.requests.lock().unwrap()[0].body);
-    assert!(sent[0]["url"].as_str().unwrap().ends_with(&b64(PNG)));
+    assert!(sent[0]["url"].as_str().unwrap().ends_with(&b64(&png())));
     assert!(raw_transcript(&root).contains("freehand-image:"));
 }
 
@@ -194,7 +196,7 @@ fn an_image_block_with_a_path_goes_to_claude_as_its_snapshot() {
             let (tmp, root) = session(&fake, config, "unused");
             let path = tmp.path().join("work/image.png");
             if readable {
-                std::fs::write(&path, PNG).unwrap();
+                std::fs::write(&path, png()).unwrap();
             }
             let image = json!({"type": "image", "path": path, "cache_control": {"type": "ephemeral"}});
             let mut items = vec![json!({"role": "user", "content": [{"type": "text", "text": "look"}]})];
@@ -217,13 +219,103 @@ fn an_image_block_with_a_path_goes_to_claude_as_its_snapshot() {
             let (sent, kept) = (block(body["messages"].as_array().unwrap()), block(&transcript(&root)));
             assert_eq!(sent["cache_control"], json!({"type": "ephemeral"}));
             if readable {
-                assert_eq!(sent["source"], json!({"type": "base64", "media_type": "image/png", "data": b64(PNG)}));
+                assert_eq!(sent["source"], json!({"type": "base64", "media_type": "image/png", "data": b64(&png())}));
                 let digest = kept["source"]["url"].as_str().unwrap().strip_prefix("freehand-image:").unwrap();
-                assert_eq!(std::fs::read(root.join("image-blobs").join(digest)).unwrap(), PNG);
+                assert_eq!(std::fs::read(root.join("image-blobs").join(digest)).unwrap(), png());
             } else {
                 let text = "[harness] image not sent: image does not exist or is not a regular file.";
                 assert_eq!((&sent["text"], &kept["text"]), (&json!(text), &json!(text)));
             }
         }
+    }
+}
+
+/// Each picture format as a download or a screenshot leaves it when it is cut short, and a PNG with a wrong checksum.
+fn damaged_images() -> Vec<(&'static str, Vec<u8>)> {
+    let cut = |data: &str, n: usize| {
+        let mut data = unb64(data);
+        data.truncate(data.len() - n);
+        data
+    };
+    let mut crc = png();
+    let at = crc.len() - 13;
+    crc[at] ^= 1;
+    vec![
+        ("header", png()[..8].to_vec()),
+        ("png", cut(PNG_B64, 1)),
+        ("png-crc", crc),
+        ("jpeg", cut(JPEG_B64, 2)),
+        ("gif", cut(GIF_B64, 1)),
+        ("webp", cut(WEBP_B64, 1)),
+    ]
+}
+
+#[test]
+fn a_damaged_image_is_neither_kept_nor_sent_beside_a_whole_one() {
+    // Upstream #793: an image still being written was frozen, and the service refused every later request.
+    for (name, damaged) in damaged_images() {
+        let fake = serve(vec![chat_text("ok"), chat_text("ok")]);
+        let (tmp, root) = session(&fake, chat_config(), "unused");
+        std::fs::write(tmp.path().join("work/good.png"), png()).unwrap();
+        std::fs::write(tmp.path().join("work/partial"), &damaged).unwrap();
+        let mut a = agent(&root);
+        a.start().unwrap();
+        add(&root, &[picture("partial"), picture("good.png")]);
+        assert_eq!(a.submit("inspect", vec![], true).unwrap().0, "replied");
+        assert_eq!(agent(&root).run().unwrap(), 0);
+        let reqs = fake.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2, "{name}");
+        for r in &reqs {
+            let whole = json!({"url": format!("data:image/png;base64,{PNG_B64}"), "detail": "low"});
+            assert_eq!(sent_images(&r.body), [whole], "{name}");
+            assert!(r.body["messages"].to_string().contains("image not sent"), "{name}");
+        }
+        let kept: Vec<Vec<u8>> = blobs(&root).iter().map(|p| std::fs::read(p).unwrap()).collect();
+        assert_eq!(kept, [png()], "{name}");
+    }
+}
+
+#[test]
+fn whole_images_of_every_format_are_sent() {
+    let gif89 = [b"GIF89a", &unb64(GIF_B64)[6..]].concat();
+    for (mime, data) in [
+        ("image/png", png()),
+        ("image/jpeg", unb64(JPEG_B64)),
+        ("image/gif", unb64(GIF_B64)),
+        ("image/gif", gif89),
+        ("image/webp", unb64(WEBP_B64)),
+    ] {
+        let fake = serve(vec![chat_text("ok")]);
+        let (tmp, root) = session(&fake, chat_config(), "unused");
+        std::fs::write(tmp.path().join("work/picture"), &data).unwrap();
+        let mut a = agent(&root);
+        a.start().unwrap();
+        add(&root, &[picture("picture")]);
+        assert_eq!(a.submit("inspect", vec![], true).unwrap().0, "replied");
+        let sent = sent_images(&fake.requests.lock().unwrap()[0].body);
+        assert_eq!(sent, [json!({"url": format!("data:{mime};base64,{}", b64(&data)), "detail": "low"})]);
+    }
+}
+
+#[test]
+fn an_old_snapshot_of_an_incomplete_png_is_skipped_on_resume() {
+    let fake = serve(vec![chat_text("ok"), chat_text("ok")]);
+    let (_tmp, root) = session(&fake, chat_config(), "unused");
+    // An earlier version froze the incomplete image, so its digest still matches the file.
+    let damaged = &png()[..8];
+    let digest = freehand::util::sha_hex(damaged);
+    std::fs::create_dir(root.join("image-blobs")).unwrap();
+    std::fs::write(root.join("image-blobs").join(&digest), damaged).unwrap();
+    add(&root, &[picture(&format!("freehand-image:{digest}"))]);
+    agent(&root).save_meta();
+    assert_eq!(agent(&root).run().unwrap(), 0);
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("continue", vec![], true).unwrap().0, "replied");
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    for r in &reqs {
+        assert!(sent_images(&r.body).is_empty());
+        assert!(r.body["messages"].to_string().contains("image not sent"));
     }
 }

@@ -8,8 +8,8 @@ pub const IMAGE_TOKENS_EST: i64 = 1500; // a rough per-image figure for the disp
 pub const IMAGE_TYPES: &[&str] = &["input_image", "image", "image_url"]; // Responses, Messages, Chat Completions
 pub const VIEW_LABEL_CHARS: usize = 400; // text a model may add beside the images it views
 
-/// Supported image MIME sniffed from the leading bytes, or "" when the payload is not one. The extension is not
-/// evidence: a .png that is an HTML error page would be rejected by the API for the whole request.
+/// The format by its signature, or "" when the payload is not a supported image. It does not tell whether the file
+/// finished writing. The extension is not evidence: a .png can be an HTML error page.
 pub fn image_mime(data: &[u8]) -> &'static str {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
