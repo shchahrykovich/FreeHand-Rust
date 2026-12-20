@@ -48,7 +48,7 @@ pub const RETRY_DELAY_S: f64 = 0.2;
 pub const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 pub const LOCAL_REFUSED_TRIES: u32 = 3;
 pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
-/// Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
+/// Error codes retrying cannot fix (Sign in with ChatGPT, API quota/auth, and rejected requests).
 pub const NON_RETRYABLE_CODES: &[&str] = &[
     "subscription_sharing_usage_limit_exceeded",
     "subscription_sharing_user_not_eligible",
@@ -68,6 +68,7 @@ pub const NON_RETRYABLE_CODES: &[&str] = &[
     "context_length_exceeded",
     "model_not_found",
     "content_policy_violation",
+    "invalid_prompt",
 ];
 pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
 

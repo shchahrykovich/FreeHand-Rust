@@ -83,6 +83,20 @@ fn a_rejected_key_ends_the_run_with_a_readable_error() {
 }
 
 #[test]
+fn terminal_stream_error_codes_are_not_retried() {
+    for code in ["invalid_prompt", "insufficient_quota"] {
+        let error = json!({"type": "invalid_request_error", "code": code, "message": "Invalid prompt"});
+        let failure = Reply::Sse(sse(&[json!({"type": "error", "error": error})]));
+        let fake = serve(vec![failure, responses_text("ok")]);
+        let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
+        let mut a = agent(&root);
+        assert_eq!(a.run().unwrap(), 1, "{code}");
+        assert_eq!(fake.requests.lock().unwrap().len(), 1, "{code} is not retried");
+        assert_eq!(a.meta["throttle_waits"], 0, "{code}");
+    }
+}
+
+#[test]
 fn an_edited_transcript_is_adopted_before_the_next_call() {
     let fake = serve(vec![responses_text("first"), responses_text("second")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol", "max_turns": null}), "unused");
