@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `9f33bc6467c34a714a92f4be508fb8e988a302a3` (2026-12-18, version 0.1.5) |
+| Ported from commit | `deb58939a78916349ffe50c50deeae555c7e770f` (2026-12-19, version 0.1.6) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 9f33bc6..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 9f33bc6 Upstream -- src/freehand/runtime`
+2. `git log --oneline deb5893..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff deb5893 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -108,7 +108,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Opening a long conversation with its recent turns only, and "Load earlier messages" for the rest | `control.py` (`HistoryIndex`), `export.py`, `server.py`, `web/app.js`, `web/timeline.js` | `freehand app` reads the journal itself and shows every turn at once: a conversation of 300 turns and 3000 commands opened in about 0.1 s (release build, 2026-12-18) |
-| In the model menu of `freehand app`: the other connections' models, favorites and recent models, and the connection and source beside each model | `web/app.js`, `server.py` | the menu lists the active connection's models by name |
+| In the model menu of `freehand app`: the connection menu to browse another saved connection, the search across connections, favorites, and the source beside each model | `web/app.js`, `server.py` | the menu lists the active connection's models by name; as in Python, a click on a model keeps the menu open for the effort |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | |
 | Lifecycle hooks | `hooks.py` | |
