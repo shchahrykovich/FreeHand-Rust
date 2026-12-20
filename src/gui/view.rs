@@ -767,9 +767,9 @@ fn models_panel(ui: &mut Ui, model: &str, effort: &str, models: &ModelList, out:
     ScrollArea::vertical().id_salt("model-list").max_height(260.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for m in &listed {
+            // the panel stays open, so the effort can be set next (app.js `pick(row)`); Enter in the search closes
             if menu_row(ui, &models::label(m), m == model, p.ink).on_hover_text(m).clicked() && m != model {
                 out.push(Action::Model(m.clone()));
-                ui.close();
             }
         }
     });
@@ -812,5 +812,45 @@ mod tests {
         assert_eq!(offered_efforts("high"), ["low", "medium", "high", "xhigh", "max"]);
         // an effort set elsewhere stays in the bar, in its place among the levels
         assert_eq!(offered_efforts("none"), ["none", "low", "medium", "high", "xhigh", "max"]);
+    }
+
+    /// The models panel in a closable scope for one frame with *events*: what it asked for, whether it closed, and
+    /// the clickable rows the frame laid out (the rows of the model list are 28 points high).
+    fn models_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> (Vec<Action>, bool, Vec<Rect>) {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let models = ModelList { models: vec!["first-model".into(), "second-model".into()], ..Default::default() };
+        let p = theme::palette(true);
+        let (mut actions, mut closed) = (vec![], false);
+        let mut out = ctx.run_ui(input, |ui| {
+            let r = ui.scope_builder(egui::UiBuilder::new().closable(), |ui| {
+                models_panel(ui, "first-model", "high", &models, &mut actions, &p)
+            });
+            closed = r.response.should_close();
+        });
+        out.textures_delta.clear(); // no renderer takes the font texture here
+        let mut rows: Vec<Rect> = ctx.viewport(|v| {
+            let widgets = v.prev_pass.widgets.get_layer(egui::LayerId::background());
+            widgets.filter(|w| w.sense.senses_click() && w.rect.height() == 28.0).map(|w| w.rect).collect()
+        });
+        rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        (actions, closed, rows)
+    }
+
+    #[test]
+    fn clicking_a_model_keeps_the_panel_open_for_the_effort() {
+        let ctx = egui::Context::default();
+        let (_, _, rows) = models_frame(&ctx, vec![]);
+        let at = rows[1].center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        models_frame(&ctx, vec![egui::Event::PointerMoved(at), button(true)]);
+        let (actions, closed, _) = models_frame(&ctx, vec![button(false)]);
+        assert_eq!(actions, [Action::Model("second-model".into())]);
+        assert!(!closed, "app.js `pick(row)` keeps the picker open so the effort can be set next");
     }
 }
