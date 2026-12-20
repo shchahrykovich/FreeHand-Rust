@@ -11,6 +11,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
+/// The model call's error body for a 3xx answer (providers.py `_REDIRECT_ERROR`).
+pub const REDIRECT_ERROR: &str = "The API returned a redirect. Configure the final API address instead.";
 
 /// What went wrong below HTTP, in the classes the retry logic needs.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,9 +133,12 @@ fn is_loopback(url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A client: the system proxy from the environment, but never for an address on this machine.
+/// A client: the system proxy from the environment, but never for an address on this machine. It follows no
+/// redirect: only the configured endpoint may receive an API request, its headers and its body (auth.py
+/// `api_opener`). A 3xx answer comes back as a response, which the callers turn into an error.
 pub fn agent_for(url: &str, read_timeout: Duration) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(30))
         .timeout_read(read_timeout)
         .timeout_write(Duration::from_secs(300))
@@ -193,6 +198,10 @@ pub fn get_json_with(url: &str, headers: &[(&str, &str)], timeout: Duration) -> 
 
 fn read_json_response(resp: Result<ureq::Response, ureq::Error>) -> Result<serde_json::Value, HttpError> {
     match resp {
+        // urllib raises HTTPError for a redirect that it does not follow
+        Ok(r) if (300..400).contains(&r.status()) => {
+            Err(HttpError::Status { status: r.status(), body: r.into_string().unwrap_or_default() })
+        }
         Ok(r) => {
             let text = r.into_string().map_err(|e| HttpError::Net(classify_io(&e)))?;
             if text.trim().is_empty() {
@@ -338,6 +347,11 @@ pub fn post_streamed(
                 req = req.set(k, v);
             }
             match req.send_bytes(&body) {
+                Ok(resp) if (300..400).contains(&resp.status()) => {
+                    let status = resp.status();
+                    let fail = PostError::Status { status, body: REDIRECT_ERROR.into(), retry_after: None };
+                    let _ = tx.send(Msg::Fail(fail));
+                }
                 Ok(resp) => {
                     let content_type = resp.header("content-type").unwrap_or("").to_string();
                     let ra = header_retry(&resp);
@@ -431,6 +445,81 @@ mod tests {
         assert!(is_loopback("http://localhost/v1"));
         assert!(is_loopback("http://[::1]:8080"));
         assert!(!is_loopback("https://api.openai.com/v1"));
+    }
+
+    /// A server that answers `/direct` with `{"ok": true}` and `/<status>` with that redirect to `/direct`.
+    fn redirecting_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = paths.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                reader.read_line(&mut head).unwrap();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.lock().unwrap().push(path.clone());
+                let reply = if path == "/direct" {
+                    let body = r#"{"ok": true}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    format!(
+                        "HTTP/1.1 {} Moved\r\nLocation: /direct\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        &path[1..]
+                    )
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, paths)
+    }
+
+    #[test]
+    fn api_requests_require_the_final_url() {
+        let (url, paths) = redirecting_server();
+        let t = Duration::from_secs(5);
+        let model = |path: &str| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            post_streamed(&format!("{url}{path}"), &[], b"{}".to_vec(), t, cancel).map(|mut s| s.read_all().unwrap())
+        };
+        assert_eq!(get_json(&format!("{url}/direct"), None, t).unwrap(), serde_json::json!({"ok": true}));
+        assert_eq!(post_form(&format!("{url}/direct"), &[], t).unwrap(), serde_json::json!({"ok": true}));
+        assert_eq!(model("/direct").unwrap(), b"{\"ok\": true}");
+        for status in [301u16, 302, 303, 307, 308] {
+            let path = format!("/{status}");
+            paths.lock().unwrap().clear();
+            for res in [get_json(&format!("{url}{path}"), None, t), post_form(&format!("{url}{path}"), &[], t)] {
+                match res {
+                    Err(HttpError::Status { status: s, .. }) => assert_eq!(s, status),
+                    other => panic!("{status}: {other:?}"),
+                }
+            }
+            match model(&path) {
+                Err(PostError::Status { status: s, body, retry_after: None }) => {
+                    assert_eq!(s, status);
+                    assert_eq!(body, REDIRECT_ERROR);
+                }
+                other => panic!("{status}: {other:?}"),
+            }
+            assert_eq!(*paths.lock().unwrap(), vec![path.clone(), path.clone(), path]);
+        }
     }
 
     #[test]
