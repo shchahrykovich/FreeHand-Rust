@@ -62,7 +62,8 @@ pub const PROVIDER_SETTINGS: &[&str] = &[
     "model_options",
     "service_tier",
 ];
-pub const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"]; // per directory, the first that exists
+/// Setting `instruction_fallbacks`: read when a directory has no AGENTS.md.
+pub const INSTRUCTION_FALLBACKS: &[&str] = &["CLAUDE.md"];
 
 pub fn default_model(provider: &str) -> Value {
     match provider {
@@ -1389,15 +1390,33 @@ pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
-/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+/// AGENTS.md (or the first `instruction_fallbacks` file, CLAUDE.md by default) from the repository root down to cwd,
+/// outermost first.
 pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     let cwd = resolve(cwd);
     let root = git_root(&cwd).map(|r| resolve(&r)).unwrap_or_else(|| cwd.clone());
     let mut dirs: Vec<PathBuf> = vec![cwd.clone()];
     dirs.extend(cwd.ancestors().skip(1).filter(|p| p.starts_with(&root)).map(Path::to_path_buf));
     let mut found = vec![];
+    let defaults = || INSTRUCTION_FALLBACKS.iter().map(|n| json!(n)).collect::<Vec<_>>();
+    let fallbacks = match load_settings().get("instruction_fallbacks") {
+        Some(Value::Array(a)) => a.clone(),
+        _ => defaults(),
+    };
+    let mut names = vec!["AGENTS.md".to_string()];
+    for n in fallbacks.iter().filter_map(Value::as_str) {
+        // plain, visible file names only: no separators, `.`/`..`, hidden names or absolute paths
+        if !n.is_empty()
+            && !n.contains('/')
+            && !n.starts_with('.')
+            && !n.contains('\\')
+            && !names.iter().any(|x| x == n)
+        {
+            names.push(n.to_string());
+        }
+    }
     for d in dirs.iter().rev() {
-        for name in PROJECT_FILES {
+        for name in &names {
             if d.join(name).is_file() {
                 found.push(d.join(name));
                 break;
@@ -1768,6 +1787,51 @@ mod tests {
             assert!(trusted.ends_with("</context>\n\n"));
             let untrusted = context_block(&dir, 40000, false);
             assert!(!untrusted.contains("Use tabs.") && !untrusted.contains("<skills>"));
+        });
+    }
+
+    #[test]
+    fn the_instruction_fallbacks_setting_turns_claude_md_off() {
+        with_home(|home| {
+            let dir = home.join("proj");
+            std::fs::create_dir_all(&dir).unwrap();
+            let names = |d: &Path| -> Vec<String> {
+                project_files(d).iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect()
+            };
+            std::fs::write(dir.join("CLAUDE.md"), "claude rules").unwrap();
+            assert_eq!(names(&dir), ["CLAUDE.md"]);
+            save_setting("instruction_fallbacks", json!([])).unwrap();
+            assert!(project_files(&dir).is_empty());
+            save_setting("instruction_fallbacks", json!(["RULES.md"])).unwrap();
+            std::fs::write(dir.join("RULES.md"), "r").unwrap();
+            assert_eq!(names(&dir), ["RULES.md"]);
+            std::fs::write(dir.join("AGENTS.md"), "a").unwrap();
+            assert_eq!(names(&dir), ["AGENTS.md"]);
+            save_setting("instruction_fallbacks", json!("RULES.md")).unwrap();
+            std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+            assert_eq!(names(&dir), ["CLAUDE.md"], "a value that is not a list means the default");
+        });
+    }
+
+    #[test]
+    fn the_instruction_fallbacks_ignore_paths_hidden_names_and_duplicates() {
+        with_home(|home| {
+            let top = home.join("proj");
+            let sub = top.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(top.join("OUTSIDE.md"), "x").unwrap();
+            std::fs::write(sub.join(".hidden.md"), "x").unwrap();
+            std::fs::write(sub.join("RULES.md"), "r").unwrap();
+            let outside = top.join("OUTSIDE.md").to_string_lossy().into_owned();
+            let bad = json!(["../OUTSIDE.md", "sub/RULES.md", outside, "..", ".", ".hidden.md", "a\\b.md", 3, ""]);
+            save_setting("instruction_fallbacks", bad.clone()).unwrap();
+            assert!(project_files(&sub).is_empty());
+            let mut good = bad.as_array().unwrap().clone();
+            good.extend([json!("RULES.md"), json!("RULES.md")]);
+            save_setting("instruction_fallbacks", Value::Array(good)).unwrap();
+            let found = project_files(&sub);
+            assert_eq!(found.len(), 1);
+            assert!(found[0].ends_with("sub/RULES.md"));
         });
     }
 }
