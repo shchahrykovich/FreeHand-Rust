@@ -970,6 +970,17 @@ fn cmd_models(provider: Option<String>) -> i32 {
                 eprintln!("{}", session::credentials_problem(&cfg).unwrap_or_else(|| format!("Set {env}.")));
                 return 1;
             }
+            // no key is chosen for this address
+            Ok(None) if name == ANTHROPIC => {
+                if env.is_empty() {
+                    eprintln!(
+                        "Name the variable that holds the key for this address (\"api_key_env\" in config.json)."
+                    );
+                } else {
+                    eprintln!("Set {env}.");
+                }
+                return 1;
+            }
             Ok(None) => String::new(),
         }
     };

@@ -1340,6 +1340,40 @@ fn listing_models_at_another_address_does_not_send_the_openai_key() {
 
 const OTHER: &str = "sk-other-made-up";
 
+#[test]
+fn listing_anthropic_models_at_another_address_needs_a_key_named_for_it() {
+    // Upstream #913: nothing is asked of another address without a key that the config names for it.
+    let list = Reply::Status(200, r#"{"data": [{"id": "gw-claude", "display_name": "GW Claude"}]}"#.into());
+    let fake = serve(vec![list]);
+    let home = tempfile::tempdir().unwrap();
+    let models = |settings: Value, other: Option<&str>| {
+        std::fs::write(home.path().join("config.json"), settings.to_string()).unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_freehand"));
+        command.arg("models").env("FREEHAND_HOME", home.path()).env_remove("OTHER_API_KEY");
+        command.env("ANTHROPIC_API_KEY", "sk-ant-made-up").env("ANTHROPIC_AUTH_TOKEN", "sk-ant-made-up");
+        if let Some(key) = other {
+            command.env("OTHER_API_KEY", key);
+        }
+        command.output().unwrap()
+    };
+    let named = json!({"provider": "anthropic", "api_base": fake.base, "api_key_env": "OTHER_API_KEY"});
+    let unnamed = json!({"provider": "anthropic", "api_base": fake.base});
+    for (settings, said) in [
+        (unnamed, "Name the variable that holds the key for this address (\"api_key_env\" in config.json).\n"),
+        (named.clone(), "Set OTHER_API_KEY.\n"),
+    ] {
+        let out = models(settings, None);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), said);
+        assert_eq!(out.status.code(), Some(1));
+    }
+    assert!(fake.requests.lock().unwrap().is_empty());
+    let out = models(named, Some(OTHER));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "gw-claude  (GW Claude)\n", "{out:?}");
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs[0].header("x-api-key"), Some(OTHER));
+    assert_eq!(reqs[0].header("authorization"), None);
+}
+
 /// `freehand ARGS` against `fake` in a home of its own, with `key` in the variable OTHER_API_KEY.
 fn with_other_key(fake: &Fake, saved: Option<&str>, key: Option<&str>, args: &[&str]) -> std::process::Output {
     let home = tempfile::tempdir().unwrap();
