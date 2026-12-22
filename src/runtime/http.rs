@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(100);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The model call's error body for a 3xx answer (providers.py `_REDIRECT_ERROR`).
 pub const REDIRECT_ERROR: &str = "The API returned a redirect. Configure the final API address instead.";
 
@@ -93,16 +94,21 @@ fn classify_text(msg: &str, connect: bool) -> NetError {
 fn classify(err: &ureq::Transport) -> NetError {
     use ureq::ErrorKind as K;
     let msg = err.to_string();
+    let inner = std::error::Error::source(err).and_then(|s| s.downcast_ref::<std::io::Error>());
     match err.kind() {
-        K::Dns => NetError::Dns(msg),
+        // the name was found, but none of its addresses answered (tcp.rs)
+        K::Dns => match inner.and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref::<super::tcp::ConnectFailed>()) {
+            Some(failed) => match classify_io(&failed.0) {
+                NetError::Other { msg, .. } => NetError::Other { connection: true, msg },
+                known => known,
+            },
+            None => NetError::Dns(msg),
+        },
         K::ConnectionFailed => classify_text(&msg, true),
-        K::Io => {
-            let inner = std::error::Error::source(err).and_then(|s| s.downcast_ref::<std::io::Error>());
-            match inner {
-                Some(io) => classify_io(io),
-                None => classify_text(&msg, false),
-            }
-        }
+        K::Io => match inner {
+            Some(io) => classify_io(io),
+            None => classify_text(&msg, false),
+        },
         _ => classify_text(&msg, false),
     }
 }
@@ -139,7 +145,8 @@ fn is_loopback(url: &str) -> bool {
 pub fn agent_for(url: &str, read_timeout: Duration) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(Duration::from_secs(30))
+        .timeout_connect(CONNECT_TIMEOUT)
+        .resolver(|netloc: &str| super::tcp::resolve(netloc, CONNECT_TIMEOUT))
         .timeout_read(read_timeout)
         .timeout_write(Duration::from_secs(300))
         .user_agent(&format!("freehand/{}", super::agent::VERSION));
@@ -459,7 +466,9 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut head = String::new();
-                reader.read_line(&mut head).unwrap();
+                if reader.read_line(&mut head).unwrap_or(0) == 0 {
+                    continue; // a connection that only tried the address
+                }
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 let mut length = 0;
                 loop {
@@ -526,13 +535,24 @@ mod tests {
     fn refused_connection_is_classified() {
         // a port nothing listens on: bind, take the port, close
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let err = post_streamed(&format!("http://127.0.0.1:{port}/x"), &[], vec![], Duration::from_secs(5), cancel)
-            .err()
-            .unwrap();
-        match err {
-            PostError::Net(n) => assert!(matches!(n, NetError::Refused(_)), "{n:?}"),
-            other => panic!("{other:?}"),
+        // localhost usually has two addresses, which are tried before ureq connects
+        for host in ["127.0.0.1", "localhost"] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let err = post_streamed(&format!("http://{host}:{port}/x"), &[], vec![], Duration::from_secs(5), cancel)
+                .err()
+                .unwrap();
+            match err {
+                PostError::Net(n) => assert!(matches!(n, NetError::Refused(_)), "{host}: {n:?}"),
+                other => panic!("{host}: {other:?}"),
+            }
         }
+    }
+
+    #[test]
+    fn a_name_with_two_addresses_reaches_the_one_that_listens() {
+        let (url, _) = redirecting_server();
+        let url = url.replace("127.0.0.1", "localhost");
+        let got = get_json(&format!("{url}/direct"), None, Duration::from_secs(5)).unwrap();
+        assert_eq!(got, serde_json::json!({"ok": true}));
     }
 }
