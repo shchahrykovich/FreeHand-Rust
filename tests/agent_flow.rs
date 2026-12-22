@@ -10,6 +10,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[test]
+fn a_replayed_tool_call_runs_once() {
+    // Upstream #570: a service that sends one output item twice made the command run twice.
+    let Reply::Sse(text) = responses_call("call_1", "echo ran >> runs") else { unreachable!() };
+    let (item, end) = text.split_once("\n\n").unwrap();
+    let fake = serve(vec![Reply::Sse(format!("{item}\n\n{item}\n\n{end}")), responses_text("ok")]);
+    let (tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "go");
+    assert_eq!(agent(&root).run().unwrap(), 0);
+    let reqs = fake.requests.lock().unwrap().clone();
+    let sent = reqs[1].body["input"].as_array().unwrap();
+    assert_eq!(sent.iter().filter(|i| i["type"] == "function_call_output").count(), 1);
+    assert_eq!(std::fs::read_to_string(tmp.path().join("work/runs")).unwrap(), "ran\n");
+}
+
+#[test]
 fn responses_turn_runs_bash_and_writes_the_session_files() {
     let fake = serve(vec![responses_call("call_1", "echo hi"), responses_text("All done.")]);
     let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "say hi");

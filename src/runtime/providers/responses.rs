@@ -94,11 +94,37 @@ impl Responses {
     }
 }
 
+/// The output items of one response. A replayed done event replaces the item at that index.
+#[derive(Default)]
+struct ResponseItems(Vec<((i64, bool), Value)>);
+
+impl ResponseItems {
+    fn add(&mut self, event: &Value) {
+        let index = event.get("output_index").and_then(Value::as_i64);
+        // A missing index gives arrival order, not an identity that can replace an indexed item.
+        let key = (index.unwrap_or(self.0.len() as i64), index.is_some());
+        let item = event["item"].clone();
+        match self.0.iter_mut().find(|(k, _)| *k == key) {
+            Some(old) => old.1 = item,
+            None => self.0.push((key, item)),
+        }
+    }
+
+    fn finish(mut self, event: &Value) -> Value {
+        let mut fin = event.get("response").and_then(Value::as_object).cloned().unwrap_or_default();
+        if !self.0.is_empty() {
+            self.0.sort_by_key(|(key, _)| key.0); // stable, as Python's sorted
+            fin.insert("output".into(), Value::Array(self.0.into_iter().map(|(_, item)| item).collect()));
+        }
+        Value::Object(fin)
+    }
+}
+
 /// Assemble a streamed Responses API call into the response object a non-streamed call returns. Output items come
 /// from `response.output_item.done`; the final `response.completed` (or `response.incomplete`) supplies status and
 /// usage. Anything else is a failure.
 pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
-    let mut items: Vec<(i64, Value)> = vec![];
+    let mut items = ResponseItems::default();
     while let Some((event, data)) = sse.next_event()? {
         if data.trim() == "[DONE]" {
             break;
@@ -111,17 +137,9 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         hooks.on_stream(&kind, &d)?;
         match kind.as_str() {
             "response.output_item.done" if d.get("item").map(Value::is_object).unwrap_or(false) => {
-                let idx = d.get("output_index").and_then(Value::as_i64).unwrap_or(items.len() as i64);
-                items.push((idx, d["item"].clone()));
+                items.add(&d);
             }
-            "response.completed" | "response.incomplete" => {
-                let mut fin = d.get("response").and_then(Value::as_object).cloned().unwrap_or_default();
-                if !items.is_empty() {
-                    items.sort_by_key(|p| p.0); // stable, as Python's sorted
-                    fin.insert("output".into(), Value::Array(items.into_iter().map(|p| p.1).collect()));
-                }
-                return Ok(Value::Object(fin));
-            }
+            "response.completed" | "response.incomplete" => return Ok(items.finish(&d)),
             "response.failed" => {
                 let err = d
                     .get("response")
@@ -333,6 +351,22 @@ mod tests {
         assert_eq!(items[3], json!({"type": "function_call_output", "call_id": "b", "output": "lost"}));
         assert_eq!(items.len(), 5);
         assert!(Responses.open_calls(&items).is_empty());
+    }
+
+    #[test]
+    fn a_replayed_item_replaces_the_one_at_its_index_but_items_without_an_index_stay() {
+        let mut items = ResponseItems::default();
+        for (text, index) in
+            [("old", Some(1)), ("unindexed", None), ("first", Some(0)), ("updated", Some(1)), ("last", None)]
+        {
+            let mut event = json!({"item": text});
+            if let Some(i) = index {
+                event["output_index"] = json!(i);
+            }
+            items.add(&event);
+        }
+        let done = items.finish(&json!({"type": "response.incomplete"}));
+        assert_eq!(done, json!({"output": ["first", "updated", "unindexed", "last"]}));
     }
 
     #[test]
