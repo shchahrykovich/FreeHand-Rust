@@ -1114,24 +1114,29 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
     Ok(new)
 }
 
-/// Keep a session idle until its directory has moved or been removed: the lock is held until it is dropped. Refused
-/// while a turn runs in the session elsewhere.
-pub fn locked(d: &Path) -> Result<FileLock, String> {
+/// Keep a session idle until its directory has moved or been removed: the locks are held until they are dropped.
+/// Refused while a turn runs in the session elsewhere, and while the Python Freehand still saves a file checkpoint
+/// after a reply (it holds checkpoint.lock, shared).
+pub fn locked(d: &Path) -> Result<[FileLock; 2], String> {
     let state = d.join(".state");
-    let lock = state.join("session.lock");
     // The lock is created only inside the session folder itself, not where a link leads.
     for folder in [d, &state] {
         if std::fs::symlink_metadata(folder).is_ok_and(|m| !m.is_dir()) {
             return Err(format!("{} is a link or not a directory", folder.display()));
         }
     }
-    if lock.is_symlink() {
-        return Err(format!("{} is a link", lock.display()));
-    }
-    // Taken even when no turn has made the lock file yet (a session that never ran).
-    FileLock::try_exclusive(&lock)
-        .map_err(|e| e.to_string())?
-        .ok_or("the model is working in that session in another Freehand; stop it there first".into())
+    let take = |name: &str, busy: &str| {
+        let lock = state.join(name);
+        if lock.is_symlink() {
+            return Err(format!("{} is a link", lock.display()));
+        }
+        // Taken even when nothing has made the lock file yet (a session that never ran).
+        FileLock::try_exclusive(&lock).map_err(|e| e.to_string())?.ok_or_else(|| busy.to_string())
+    };
+    Ok([
+        take("session.lock", "the model is working in that session in another Freehand; stop it there first")?,
+        take("checkpoint.lock", "A file checkpoint or deletion is in progress. Try again shortly.")?,
+    ])
 }
 
 /// Take a session out of every list by moving it to trash/ under Freehand's home: not deleted, so a mistake can be

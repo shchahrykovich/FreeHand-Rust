@@ -401,6 +401,33 @@ fn deleting_a_session_that_runs_elsewhere_is_refused() {
 }
 
 #[test]
+fn deleting_a_session_whose_checkpoint_is_still_being_saved_is_refused() {
+    // Upstream #885: the Python Freehand holds this lock, shared, while it saves the files after a reply.
+    use std::os::unix::io::AsRawFd;
+    let home = tempfile::tempdir().unwrap();
+    let (d, trace) = idle_session(home.path(), "20260101-000000-eeee");
+    let rm = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_freehand"))
+            .args(["sessions", "rm", "20260101-000000-eeee", "-y"])
+            .env("FREEHAND_HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    std::fs::create_dir_all(d.join(".state")).unwrap();
+    let file = std::fs::File::create(d.join(".state/checkpoint.lock")).unwrap();
+    // SAFETY: flock on a file descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+    let out = rm();
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(said, "A file checkpoint or deletion is in progress. Try again shortly.\n");
+    assert!(d.join("session.json").is_file() && trace.join("requests.jsonl").is_file());
+    drop(file);
+    assert_eq!(rm().status.code(), Some(0));
+    assert!(!d.exists() && !trace.exists());
+}
+
+#[test]
 fn deleting_a_session_without_an_answer_keeps_it() {
     let home = tempfile::tempdir().unwrap();
     let (d, trace) = idle_session(home.path(), "20260101-000000-dddd");
