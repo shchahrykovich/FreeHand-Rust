@@ -17,6 +17,7 @@ const PATHS: &[(&str, &str)] = &[
     ("search", "M17.5 11a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0zM20 20l-4.4-4.4"),
     ("chev", "M9 6l6 6-6 6"),
     ("down", "M7 10l5 5 5-5"),
+    ("back", "M15 6l-6 6 6 6"),
     (
         "globe",
         concat!(
@@ -127,7 +128,9 @@ mod tests {
 
     #[test]
     fn every_icon_the_window_names_has_a_path() {
-        for name in ["plus", "search", "folder", "folderOpen", "gear", "side", "moreVertical", "send", "stop", "copy"] {
+        for name in
+            ["plus", "search", "folder", "folderOpen", "gear", "side", "moreVertical", "send", "stop", "copy", "back"]
+        {
             assert!(svg(name).contains("<path d=\"M"), "{name}");
         }
     }

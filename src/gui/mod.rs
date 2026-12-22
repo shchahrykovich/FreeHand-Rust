@@ -45,7 +45,11 @@ pub fn run(start: Option<PathBuf>, session: Option<PathBuf>) -> i32 {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    match eframe::run_native("Freehand", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start, session))))) {
+    match eframe::run_native(
+        "Freehand",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, start, session)))),
+    ) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("The window could not open: {e}");
@@ -72,6 +76,49 @@ struct Toast {
     text: String,
     error: bool,
     until: f64,
+}
+
+/// A list of all projects, or of all conversations in one place, that the sidebar shows instead of its short lists.
+#[derive(Debug, Clone, PartialEq)]
+enum List {
+    Projects,
+    /// A project's folder and name.
+    Sessions(PathBuf, String),
+    /// Outside a project.
+    Conversations,
+}
+
+impl List {
+    /// What the rows are called: "View all sessions", "Search sessions", "No sessions yet".
+    fn kind(&self) -> &'static str {
+        match self {
+            List::Projects => "projects",
+            List::Sessions(..) => "sessions",
+            List::Conversations => "conversations",
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            List::Projects => "All projects",
+            List::Sessions(_, name) => name,
+            List::Conversations => "Conversations",
+        }
+    }
+}
+
+/// What the head of a full list asks for.
+#[derive(PartialEq)]
+enum ListKey {
+    Back,
+    First,
+}
+
+struct Browse {
+    list: List,
+    query: String,
+    /// The list starts at its top: it was just opened, or its search changed. Going back keeps the place.
+    to_top: bool,
 }
 
 struct App {
@@ -101,17 +148,17 @@ struct App {
     sidebar: bool,
     /// Conversations that finished while another one was shown.
     unread: HashSet<PathBuf>,
-    /// Projects showing all their conversations, not only the first MAX_LISTED.
-    unfolded: HashSet<String>,
+    /// The full lists opened with "View all"; the last one is shown, and going back returns to the one before it.
+    browse: Vec<Browse>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>, session: Option<PathBuf>) -> App {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme::install_fonts(&cc.egui_ctx);
+    fn new(ctx: &egui::Context, start: Option<PathBuf>, session: Option<PathBuf>) -> App {
+        egui_extras::install_image_loaders(ctx);
+        theme::install_fonts(ctx);
         let settings = store::Settings::load();
-        theme::apply(&cc.egui_ctx, &settings.theme);
-        let ctx = cc.egui_ctx.clone();
+        theme::apply(ctx, &settings.theme);
+        let ctx = ctx.clone();
         let notify: Notify = Arc::new(move || ctx.request_repaint());
         let sessions = session::all_sessions();
         let first = start.filter(|d| usable_start(d)).or_else(|| {
@@ -143,7 +190,7 @@ impl App {
             notify,
             sidebar: true,
             unread: HashSet::new(),
-            unfolded: HashSet::new(),
+            browse: vec![],
         };
         if let Some(dir) = session {
             app.show_session(&dir);
@@ -374,31 +421,12 @@ impl App {
             None => {
                 if nav_row(ui, "search", "Search", "⌘K", NavLook::Plain, p).clicked() {
                     self.search = Some(String::new());
+                    self.browse.clear();
                     ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
                 }
             }
             Some(q) => {
-                let r = Frame::new()
-                    .fill(p.raised)
-                    .stroke(Stroke::new(1.0, p.muted))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icons::icon(ui, "search", 16.0, p.muted);
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::TextEdit::singleline(q)
-                                    .id(Id::unique("search"))
-                                    .hint_text(RichText::new("Search conversations").color(p.faint))
-                                    .font(theme::font(13.0))
-                                    .frame(Frame::new())
-                                    .desired_width(f32::INFINITY),
-                            )
-                        })
-                        .inner
-                    })
-                    .inner;
+                let r = search_field(ui, "search", q, "Search conversations", p);
                 if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     self.search = None;
                 }
@@ -408,15 +436,28 @@ impl App {
         // the projects
         let query = self.search.clone().unwrap_or_default();
         let shown_cwd = (!self.chat().is_loose()).then(|| self.chat().cwd.clone());
-        let mut groups =
+        let projects =
             store::filter(store::projects(&self.sessions, &self.settings.projects, shown_cwd.as_deref()), &query);
         let loose = store::loose(&self.sessions);
         let loose_group = store::Project { path: None, name: "No project".into(), sessions: loose, missing: false };
-        if let Some(g) = store::filter(vec![loose_group], &query).pop().filter(|g| !g.sessions.is_empty()) {
-            groups.push(g);
-        }
+        let loose_group = store::filter(vec![loose_group], &query).pop().filter(|g| !g.sessions.is_empty());
         let mut clicked: Option<Click> = None;
-        if section_head(ui, "Projects", p) {
+        let mut browse = self.browse.pop();
+        let mut open_first = false; // Enter in a full list's search opens its first row
+        if let Some(b) = &mut browse {
+            let total = match &b.list {
+                List::Projects => projects.len(),
+                List::Sessions(path, _) => {
+                    projects.iter().find(|g| g.path.as_ref() == Some(path)).map_or(0, |g| g.sessions.len())
+                }
+                List::Conversations => loose_group.as_ref().map_or(0, |g| g.sessions.len()),
+            };
+            let asked = browse_head(ui, b, total, p);
+            if asked == Some(ListKey::Back) {
+                clicked = Some(Click::Back);
+            }
+            open_first = asked == Some(ListKey::First);
+        } else if section_head(ui, "Projects", p) {
             clicked = Some(Click::AddFolder);
         }
         let current = self.chat().dir.clone();
@@ -429,65 +470,129 @@ impl App {
             .filter_map(|o| o.chat.dir.clone())
             .collect();
         let now = util::now();
+        let state = |r: &store::Row| RowState {
+            current: current.as_deref() == Some(r.dir.as_path()),
+            busy: busy.contains(&r.dir),
+            unread: self.unread.contains(&r.dir),
+            draft: drafts.contains(&r.dir),
+        };
         let foot = 44.0;
-        ScrollArea::vertical().max_height((ui.available_height() - foot).max(60.0)).auto_shrink([false, false]).show(
-            ui,
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if groups.is_empty() {
-                    let text = if query.is_empty() { "Add a folder with + to start." } else { "Nothing found." };
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
-                    });
-                }
-                for (gi, g) in groups.iter().enumerate() {
-                    let key = g.path.as_ref().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-                    let fold_id = Id::unique(("folded", &key));
-                    let folded = query.is_empty() && ui.ctx().data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
-                    let here = g.path.is_some() && g.path == shown_cwd;
-                    let sign = if folded { folded_sign(g, &busy, &self.unread) } else { None };
-                    match project_head(ui, g, folded, here, sign, gi, p) {
-                        Some(HeadClick::Toggle) => {
-                            ui.ctx().data_mut(|d| d.insert_temp(fold_id, !folded));
+        // each list keeps its own place, so going back finds it again
+        let place = Id::unique(("side-list", self.browse.len(), browse.as_ref().map(|b| b.list.title().to_string())));
+        let mut area = ScrollArea::vertical()
+            .id_salt(place)
+            .max_height((ui.available_height() - foot).max(60.0))
+            .auto_shrink([false, false]);
+        if browse.as_mut().is_some_and(|b| std::mem::take(&mut b.to_top)) {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(b) = &browse {
+                let sessions = match &b.list {
+                    List::Projects => {
+                        let found: Vec<_> = projects.iter().filter(|g| store::matches(&g.name, &b.query)).collect();
+                        if !found.is_empty() {
+                            period_head(ui, "Recently active", p);
                         }
-                        Some(HeadClick::New) => clicked = Some(Click::New(g.path.clone())),
-                        Some(HeadClick::Reveal) => {
-                            if let Some(x) = &g.path {
-                                reveal(x);
+                        for (gi, g) in found.iter().enumerate() {
+                            if let (true, Some(path)) = (std::mem::take(&mut open_first), &g.path) {
+                                clicked = Some(Click::Browse(List::Sessions(path.clone(), g.name.clone())));
                             }
-                        }
-                        Some(HeadClick::Remove) => clicked = g.path.clone().map(Click::Remove),
-                        None => {}
-                    }
-                    if !folded {
-                        let all = self.unfolded.contains(&key) || !query.is_empty();
-                        let n = if all { g.sessions.len() } else { g.sessions.len().min(store::MAX_LISTED) };
-                        for r in &g.sessions[..n] {
-                            let state = RowState {
-                                current: current.as_deref() == Some(r.dir.as_path()),
-                                busy: busy.contains(&r.dir),
-                                unread: self.unread.contains(&r.dir),
-                                draft: drafts.contains(&r.dir),
+                            let count = match g.sessions.len() {
+                                1 => "1 session".to_string(),
+                                n => format!("{n} sessions"),
                             };
-                            if let Some(c) = session_row(ui, r, state, now, p) {
-                                clicked = Some(c);
+                            let here = g.path == shown_cwd;
+                            let look = HeadLook { folded: !here, here, sign: None, count: Some(count) };
+                            match (project_head(ui, g, look, gi, p), &g.path) {
+                                (Some(HeadClick::Toggle), Some(path)) => {
+                                    let list = List::Sessions(path.clone(), g.name.clone());
+                                    clicked = Some(Click::Browse(list));
+                                }
+                                (Some(what), _) => clicked = head_click(what, g).or(clicked.take()),
+                                (None, _) => {}
                             }
                         }
-                        if g.sessions.is_empty() {
-                            note_row(ui, "No sessions yet", p);
-                        } else if n < g.sessions.len() {
-                            let more = format!("Show all {}", g.sessions.len());
-                            if note_row(ui, &more, p).clicked() {
-                                self.unfolded.insert(key.clone());
-                            }
+                        if found.is_empty() {
+                            note_row(ui, &nothing_in(b), p);
+                        }
+                        return;
+                    }
+                    List::Sessions(path, _) => projects.iter().find(|g| g.path.as_ref() == Some(path)),
+                    List::Conversations => loose_group.as_ref(),
+                };
+                let rows = sessions.map(|g| g.sessions.as_slice()).unwrap_or_default();
+                let today = chrono::Local::now().date_naive();
+                let mut period = "";
+                for r in rows.iter().filter(|r| store::matches(&r.title, &b.query)) {
+                    let next = store::period(r, today);
+                    if next != period {
+                        period_head(ui, next, p);
+                        period = next;
+                    }
+                    if std::mem::take(&mut open_first) {
+                        clicked = Some(Click::Open(r.dir.clone()));
+                    }
+                    if let Some(c) = session_row(ui, r, state(r), now, p) {
+                        clicked = Some(c);
+                    }
+                }
+                if period.is_empty() {
+                    note_row(ui, &nothing_in(b), p);
+                }
+                return;
+            }
+            // a search shows all it finds; otherwise the lists are short
+            let limit = |n: usize| if query.is_empty() { n } else { usize::MAX };
+            let shown = store::recent(&projects, limit(store::RECENT_PROJECTS), |g| g.path == shown_cwd);
+            let more_projects = shown.len() < projects.len();
+            let last_project = shown.len();
+            let groups: Vec<&store::Project> = shown.into_iter().chain(&loose_group).collect();
+            if groups.is_empty() {
+                let text = if query.is_empty() { "Add a folder with + to start." } else { "Nothing found." };
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
+                });
+            }
+            for (gi, g) in groups.iter().enumerate() {
+                let key = g.path.as_ref().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                let fold_id = Id::unique(("folded", &key));
+                let folded = query.is_empty() && ui.ctx().data(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
+                let here = g.path.is_some() && g.path == shown_cwd;
+                let sign = if folded { folded_sign(g, &busy, &self.unread) } else { None };
+                match project_head(ui, g, HeadLook { folded, here, sign, count: None }, gi, p) {
+                    Some(HeadClick::Toggle) => {
+                        ui.ctx().data_mut(|d| d.insert_temp(fold_id, !folded));
+                    }
+                    Some(what) => clicked = head_click(what, g).or(clicked.take()),
+                    None => {}
+                }
+                if !folded {
+                    let (list, n) = match &g.path {
+                        Some(path) => (List::Sessions(path.clone(), g.name.clone()), store::RECENT_SESSIONS),
+                        None => (List::Conversations, store::RECENT_CONVERSATIONS),
+                    };
+                    let rows = store::recent(&g.sessions, limit(n), |r| current.as_ref() == Some(&r.dir));
+                    for r in &rows {
+                        if let Some(c) = session_row(ui, r, state(r), now, p) {
+                            clicked = Some(c);
                         }
                     }
-                    ui.add_space(6.0);
+                    if rows.is_empty() {
+                        note_row(ui, "No sessions yet", p);
+                    } else if rows.len() < g.sessions.len() && view_all(ui, &list, 24.0, p) {
+                        clicked = Some(Click::Browse(list));
+                    }
                 }
-                ui.add_space(8.0);
-            },
-        );
+                ui.add_space(6.0);
+                if more_projects && gi + 1 == last_project && view_all(ui, &List::Projects, 6.0, p) {
+                    clicked = Some(Click::Browse(List::Projects));
+                }
+            }
+            ui.add_space(8.0);
+        });
         // the foot (`.side-foot`): Settings
         ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
             let (rect, r) = ui.allocate_exact_size(egui::vec2(110.0, 34.0), Sense::click());
@@ -513,7 +618,15 @@ impl App {
                 clicked = Some(Click::Settings);
             }
         });
+        self.browse.extend(browse);
         match clicked {
+            Some(Click::Browse(list)) => {
+                self.search = None;
+                self.browse.push(Browse { list, query: String::new(), to_top: true });
+            }
+            Some(Click::Back) => {
+                self.browse.pop();
+            }
             Some(Click::Open(d)) => self.show_session(&d),
             Some(Click::New(d)) => self.new_conversation(d.as_deref(), &ctx),
             Some(Click::AddFolder) => self.add_folder(&ctx),
@@ -1110,6 +1223,8 @@ enum Click {
     Remove(PathBuf),
     Settings,
     Menu(PathBuf, String, MenuItem),
+    Browse(List),
+    Back,
 }
 
 enum HeadClick {
@@ -1117,6 +1232,30 @@ enum HeadClick {
     New,
     Reveal,
     Remove,
+}
+
+/// What a click on a project's tools asks of the app; showing the folder is done here.
+fn head_click(what: HeadClick, g: &store::Project) -> Option<Click> {
+    match what {
+        HeadClick::Toggle => None,
+        HeadClick::New => Some(Click::New(g.path.clone())),
+        HeadClick::Reveal => {
+            if let Some(path) = &g.path {
+                reveal(path);
+            }
+            None
+        }
+        HeadClick::Remove => g.path.clone().map(Click::Remove),
+    }
+}
+
+struct HeadLook {
+    folded: bool,
+    here: bool,
+    /// What the hidden rows do: `folded_sign`.
+    sign: Option<(bool, String)>,
+    /// "12 sessions", in the list of all projects.
+    count: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -1230,15 +1369,8 @@ fn activity_dot(ui: &Ui, at: egui::Pos2, radius: f32, working: bool, p: &Palette
 }
 
 /// A project's line (`.proj-head`): its folder and name; on hover, a new conversation and a menu.
-fn project_head(
-    ui: &mut Ui,
-    g: &store::Project,
-    folded: bool,
-    here: bool,
-    sign: Option<(bool, String)>,
-    i: usize,
-    p: &Palette,
-) -> Option<HeadClick> {
+fn project_head(ui: &mut Ui, g: &store::Project, look: HeadLook, i: usize, p: &Palette) -> Option<HeadClick> {
+    let HeadLook { folded, here, sign, count } = look;
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     let hot = r.hovered() || ui.rect_contains_pointer(rect);
     if hot {
@@ -1270,6 +1402,10 @@ fn project_head(
         activity_dot(ui, at, 4.0, working, p);
         let around = Rect::from_center_size(at, egui::vec2(14.0, 14.0));
         ui.interact(around, r.id.with("sign"), Sense::hover()).on_hover_text(text);
+    }
+    if let Some(count) = count.filter(|_| !hot) {
+        let at = egui::pos2(rect.right() - 8.0, cy);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, count, theme::font(11.5), p.faint);
     }
     let mut out = None;
     if hot && g.path.is_some() {
@@ -1361,18 +1497,114 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
     out
 }
 
-/// "No sessions yet", "Show all 80" (`.proj .none`, `.proj .all`).
-fn note_row(ui: &mut Ui, text: &str, p: &Palette) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 23.0), Sense::click());
-    let color = if r.hovered() && text.starts_with("Show") { p.ink } else { p.faint };
+/// "View all sessions ›" (`#sessions .all`); true when it was clicked.
+fn view_all(ui: &mut Ui, list: &List, left: f32, p: &Palette) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::click());
+    let color = if r.hovered() { p.ink } else { p.muted };
+    if r.hovered() {
+        ui.painter().rect_filled(rect, 7.0, p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let text = format!("View all {}", list.kind());
+    let at = rect.left_center() + egui::vec2(left, 0.0);
+    let drawn = ui.painter().text(at, egui::Align2::LEFT_CENTER, text, theme::font_medium(12.5), color);
+    let chev = Rect::from_center_size(egui::pos2(drawn.right() + 9.5, rect.center().y), egui::vec2(13.0, 13.0));
+    icons::paint(ui, chev, "chev", 13.0, color);
+    r.clicked()
+}
+
+/// The head of a full list (`.history-head`): the way back, its name and size, and its search.
+fn browse_head(ui: &mut Ui, b: &mut Browse, total: usize, p: &Palette) -> Option<ListKey> {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
+    if r.hovered() {
+        ui.painter().rect_filled(rect, 7.0, p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let cy = rect.center().y;
+    let mark = Rect::from_center_size(egui::pos2(rect.left() + 11.5, cy), egui::vec2(17.0, 17.0));
+    icons::paint(ui, mark, "back", 17.0, p.soft);
+    let count = match (&b.list, total) {
+        (List::Sessions(..), 1) => "1 session".to_string(),
+        (List::Sessions(..), n) => format!("{n} sessions"),
+        (_, n) => n.to_string(),
+    };
+    let at = egui::pos2(rect.right() - 8.0, cy);
+    let count = ui.painter().text(at, egui::Align2::RIGHT_CENTER, count, theme::font(12.0), p.muted);
+    let left = rect.left() + 27.0;
+    let job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping::truncate_at_width(count.left() - 8.0 - left),
+        ..egui::text::LayoutJob::single_section(
+            b.list.title().to_string(),
+            egui::TextFormat::simple(theme::font_semibold(14.0), p.ink),
+        )
+    };
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(egui::pos2(left, cy - galley.size().y / 2.0), galley, p.ink);
+    ui.add_space(7.0);
+    let field = search_field(ui, "browse-search", &mut b.query, &format!("Search {}", b.list.kind()), p);
+    if field.changed() {
+        b.to_top = true;
+    }
+    ui.add_space(3.0);
+    let typed = |key| (field.has_focus() || field.lost_focus()) && ui.input(|i| i.key_pressed(key));
+    if r.on_hover_text("Back to previous list").clicked() || typed(Key::Escape) {
+        Some(ListKey::Back)
+    } else {
+        typed(Key::Enter).then_some(ListKey::First)
+    }
+}
+
+fn nothing_in(b: &Browse) -> String {
+    if b.query.trim().is_empty() {
+        format!("No {} yet", b.list.kind())
+    } else {
+        "No matches".into()
+    }
+}
+
+/// "Today", "Earlier", … over the rows of a full list (`#history-list .period`).
+fn period_head(ui: &mut Ui, text: &str, p: &Palette) {
+    ui.add_space(12.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
+    let at = rect.left_center() + egui::vec2(8.0, 0.0);
+    ui.painter().text(at, egui::Align2::LEFT_CENTER, text, theme::font_medium(11.5), p.muted);
+}
+
+/// A search field of the sidebar, focused by the id *name*.
+fn search_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str, p: &Palette) -> egui::Response {
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.muted))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                icons::icon(ui, "search", 16.0, p.muted);
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(Id::unique(name))
+                        .hint_text(RichText::new(hint).color(p.faint))
+                        .font(theme::font(13.0))
+                        .frame(Frame::new())
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner
+        })
+        .inner
+}
+
+/// "No sessions yet" (`.proj .none`).
+fn note_row(ui: &mut Ui, text: &str, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 23.0), Sense::hover());
     ui.painter().text(
         rect.left_center() + egui::vec2(24.0, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
         theme::font(12.0),
-        color,
+        p.faint,
     );
-    r
 }
 
 fn hairline(ui: &mut Ui, p: &Palette) {
@@ -1561,6 +1793,7 @@ impl eframe::App for App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
             self.search = if self.search.is_some() { None } else { Some(String::new()) };
+            self.browse.clear();
             ctx.memory_mut(|m| m.request_focus(Id::unique("search")));
         }
         if self.sidebar {
@@ -1667,6 +1900,123 @@ mod tests {
         let mut out = ctx.run_ui(input, |ui| height = ui.scope(|ui| add(ui)).response.rect.height());
         out.textures_delta.clear(); // no renderer takes the font texture here
         height
+    }
+
+    /// The sidebar alone, 264×1200 points, drawn without a window; what it shows is read from the text it paints.
+    struct Side {
+        ctx: egui::Context,
+        app: App,
+        texts: Vec<(String, egui::Pos2)>,
+    }
+
+    impl Side {
+        fn new() -> Side {
+            let ctx = egui::Context::default();
+            let app = App::new(&ctx, None, None);
+            let mut side = Side { ctx, app, texts: vec![] };
+            side.frame(vec![]);
+            side.frame(vec![]);
+            side
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIDEBAR, 1200.0));
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| app.sidebar(ui, &theme::palette(true)));
+            out.textures_delta.clear();
+            self.texts.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    self.texts.push((t.galley.text().to_string(), t.visual_bounding_rect().center()));
+                }
+            }
+        }
+
+        fn click(&mut self, text: &str) {
+            let pos =
+                self.texts.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: {:?}", self.texts)).1;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(vec![egui::Event::PointerGone]);
+        }
+
+        fn key(&mut self, key: Key) {
+            let (physical_key, repeat, modifiers) = (None, false, Modifiers::NONE);
+            self.frame(vec![egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers }]);
+            self.frame(vec![]);
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t == text)
+        }
+
+        fn count(&self, start: &str) -> usize {
+            self.texts.iter().filter(|(t, _)| t.starts_with(start)).count()
+        }
+    }
+
+    #[test]
+    fn the_sidebar_is_short_and_its_full_lists_open_in_place_and_go_back() {
+        session::tests::with_home(|home| {
+            let now = util::now();
+            let add = |id: String, project: Option<PathBuf>, title: String, ago: f64| {
+                let d = home.join("sessions").join(id);
+                std::fs::create_dir_all(&d).unwrap();
+                let cwd = project.as_ref().unwrap_or(&d);
+                let data = json!({"id": "x", "cwd": cwd, "title": title, "interactive": true, "project": project});
+                std::fs::write(d.join("session.json"), data.to_string()).unwrap();
+                std::fs::write(d.join("messages.json"), json!([{"time": now - ago}]).to_string()).unwrap();
+            };
+            for n in 0..6 {
+                let folder = home.join(format!("folder{n}"));
+                std::fs::create_dir(&folder).unwrap();
+                for i in 0..if n == 5 { 9 } else { 1 } {
+                    let ago = (n * 1000 + i) as f64;
+                    add(format!("p{n}-{i}"), Some(folder.clone()), format!("task {n}.{i}"), ago);
+                }
+            }
+            for i in 0..5 {
+                add(format!("loose{i}"), None, format!("chat {i}"), 90_000.0 * 20.0 + i as f64);
+            }
+            let mut side = Side::new();
+            assert_eq!((side.count("folder"), side.count("chat ")), (4, 3), "{:?}", side.texts);
+            assert!(!side.shows("View all sessions"), "one session each");
+
+            side.click("View all conversations");
+            assert_eq!((side.count("folder"), side.count("chat ")), (0, 5), "{:?}", side.texts);
+            assert!(side.shows("Conversations") && side.shows("Earlier") && side.shows("5"));
+            side.click("Conversations");
+            assert_eq!(side.count("chat "), 3);
+
+            side.click("View all projects");
+            assert_eq!(side.count("folder"), 6);
+            assert!(side.shows("All projects") && side.shows("Recently active"));
+            side.click("Search projects");
+            side.frame(vec![egui::Event::Text("DER5".into())]);
+            side.frame(vec![]);
+            assert_eq!(side.count("folder"), 1);
+            side.key(Key::Enter);
+            assert!(side.shows("folder5") && side.shows("9 sessions"), "{:?}", side.texts);
+            assert_eq!(side.count("task 5."), 9);
+            side.click("task 5.7");
+            assert_eq!(side.app.chat().dir.as_deref(), Some(&*home.join("sessions/p5-7")));
+            assert_eq!(side.count("task 5."), 9, "the list stays when a conversation opens");
+
+            side.click("folder5");
+            assert!(side.shows("All projects") && side.count("folder") == 1, "the search is kept: {:?}", side.texts);
+            side.click("All projects");
+            assert_eq!((side.count("folder"), side.count("chat ")), (4, 3), "{:?}", side.texts);
+            // folder5 is not among the first four, but the open conversation is in it
+            assert!(side.shows("folder5") && side.shows("task 5.7") && side.shows("View all sessions"));
+        });
     }
 
     #[test]

@@ -1600,14 +1600,14 @@ pub fn uses_plan(cfg: &Map<String, Value>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::Mutex;
 
     /// FREEHAND_HOME is process-wide: tests that set it run one at a time.
     pub static HOME: Mutex<()> = Mutex::new(());
 
-    fn with_home<T>(f: impl FnOnce(&Path) -> T) -> T {
+    pub fn with_home<T>(f: impl FnOnce(&Path) -> T) -> T {
         let _g = HOME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("FREEHAND_HOME", dir.path());

@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_THEME: &str = "dark";
 /// The Python window shows thoughts as text when nothing is set.
 pub const DEFAULT_THINKING: &str = "full";
-/// Sessions listed per project at first, as in the Python window.
-pub const MAX_LISTED: usize = 60;
+/// How many rows the sidebar shows before "View all" (app.js `RECENT`).
+pub const RECENT_CONVERSATIONS: usize = 3;
+pub const RECENT_SESSIONS: usize = 6;
+pub const RECENT_PROJECTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WebProjects {
@@ -189,6 +191,39 @@ pub fn filter(projects: Vec<Project>, query: &str) -> Vec<Project> {
         .collect()
 }
 
+/// The first *limit* items, with the selected one in the last place when it comes later (app.js `recent`): it stays
+/// in sight without every row before it.
+pub fn recent<T>(items: &[T], limit: usize, selected: impl Fn(&T) -> bool) -> Vec<&T> {
+    let mut rows: Vec<&T> = items.iter().take(limit).collect();
+    if let (Some(at), Some(last)) = (items.iter().position(selected), rows.last_mut()) {
+        if at >= limit {
+            *last = &items[at];
+        }
+    }
+    rows
+}
+
+/// Whether a search in a list of all projects, sessions or conversations keeps this name.
+pub fn matches(name: &str, query: &str) -> bool {
+    name.to_lowercase().contains(&query.trim().to_lowercase())
+}
+
+/// The heading a conversation stands under in the list of all of them (app.js `sidebarPeriod`), by calendar days.
+pub fn period(row: &Row, today: chrono::NaiveDate) -> &'static str {
+    if row.pinned {
+        return "Pinned";
+    }
+    let day = chrono::DateTime::from_timestamp(row.asked as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).date_naive())
+        .unwrap_or_default();
+    match (today - day).num_days() {
+        ..=0 => "Today",
+        1 => "Yesterday",
+        2..=7 => "Previous 7 days",
+        _ => "Earlier",
+    }
+}
+
 /// "now", "5m", "3h", "2d", "4w": how long ago, for the sidebar.
 pub fn age(now: f64, then: f64) -> String {
     let s = (now - then).max(0.0) as i64;
@@ -300,6 +335,40 @@ mod tests {
         assert_eq!(filter(g.clone(), "WORD")[0].sessions.len(), 1);
         assert_eq!(filter(g.clone(), "textkit")[0].sessions.len(), 1, "the project name matches too");
         assert!(filter(g, "nothing").is_empty());
+    }
+
+    #[test]
+    fn a_short_list_keeps_the_selected_row_in_its_last_place() {
+        let items = [1, 2, 3, 4, 5];
+        assert_eq!(recent(&items, 3, |_| false), [&1, &2, &3]);
+        assert_eq!(recent(&items, 3, |i| *i == 2), [&1, &2, &3]);
+        assert_eq!(recent(&items, 3, |i| *i == 5), [&1, &2, &5]);
+        assert_eq!(recent(&items[..2], 3, |i| *i == 2), [&1, &2]);
+        assert!(recent(&items[..0], 3, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_list_search_ignores_case_and_outer_spaces() {
+        assert!(matches("Fix Login", " login "));
+        assert!(matches("Fix Login", ""));
+        assert!(!matches("Fix Login", "logout"));
+    }
+
+    #[test]
+    fn conversations_stand_under_calendar_days() {
+        use chrono::TimeZone;
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let at = |days: i64, hour: u32, pinned: bool| {
+            let day = today - chrono::Duration::days(days);
+            let asked = chrono::Local.from_local_datetime(&day.and_hms_opt(hour, 30, 0).unwrap()).unwrap();
+            period(&Row { dir: "/s".into(), title: String::new(), asked: asked.timestamp() as f64, pinned }, today)
+        };
+        assert_eq!(at(0, 3, false), "Today");
+        assert_eq!(at(-1, 3, false), "Today", "a clock that is ahead");
+        assert_eq!(at(1, 23, false), "Yesterday");
+        assert_eq!((at(2, 12, false), at(7, 12, false)), ("Previous 7 days", "Previous 7 days"));
+        assert_eq!(at(8, 12, false), "Earlier");
+        assert_eq!(at(8, 12, true), "Pinned");
     }
 
     #[test]

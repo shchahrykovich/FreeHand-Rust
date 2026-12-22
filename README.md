@@ -68,7 +68,8 @@ the model. Ctrl-C stops a turn, Ctrl-D leaves.
 `freehand app` is a native window (egui), drawn after the Python Freehand's browser interface: the same sidebar of
 projects, the same conversation view and the same composer. It reads and writes the same files as the Python
 version, so both list the same conversations, and both use the `web_theme`, `show_thinking` and `web_projects`
-settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles.
+settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles. The sidebar shows the latest few
+projects and conversations; "View all" opens a full list with its own search in the same place.
 
 ## Files
 
