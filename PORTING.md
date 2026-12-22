@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `74db2df072a8cb5facc75c5ea6d76762e36d1012` (2026-12-21, version 0.1.6) |
+| Ported from commit | `e8dfbed8698628f766c4ee719cbe7df94e4cf20e` (2026-12-21, version 0.1.6) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 74db2df..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 74db2df Upstream -- src/freehand/runtime`
+2. `git log --oneline e8dfbed..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff e8dfbed Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -67,6 +67,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | `src/freehand/runtime/imagefiles.py` | [src/runtime/imagefiles.rs](src/runtime/imagefiles.rs) (local images kept in the session as `image-blobs/`) |
 | `src/freehand/runtime/progress.py` | [src/runtime/progress.rs](src/runtime/progress.rs) |
 | `src/freehand/runtime/shellenv.py` | [src/runtime/shellenv.rs](src/runtime/shellenv.rs) |
+| `src/freehand/runtime/tcp.py` | [src/runtime/tcp.rs](src/runtime/tcp.rs) (which address of a name to connect to) |
+| `src/freehand/runtime/osutil.py` | its POSIX side only, where it was before: `util::FileLock`, `util::which`, the process group in `agent.rs` |
 | `urllib` calls in the runtime | [src/runtime/http.rs](src/runtime/http.rs) (`ureq`, cancellable streams) |
 | `json.dumps` | [src/pyjson.rs](src/pyjson.rs) |
 | small helpers (atomic writes, locks, time) | [src/util.rs](src/util.rs) |
@@ -111,7 +113,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | In the model menu of `freehand app`: the connection menu to browse another saved connection, the search across connections, favorites, and the source beside each model | `web/app.js`, `server.py` | the menu lists the active connection's models by name; as in Python, a click on a model keeps the menu open for the effort |
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
-| Snapshots and `/undo` | `snapshots.py` | |
+| Snapshots and `/undo` | `snapshots.py` | deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
+| Native Windows (Git Bash, job objects, a console of its own, the desktop build) | `runtime/osutil.py`, `winpty.py`, `gitpaths.py`, `install.ps1`, `desktop/` | the port needs a Unix system |
 | Lifecycle hooks | `hooks.py` | |
 | The personal status line above the footer (setting `status_line` or `footer_command` in `config.json`) | `hooks.py`, `ui.py`, `tui.py` | the boolean `status_line` of a session's own `config.json` is ported |
 | User slash commands (Markdown files), skills by name with `/`, also in the middle of a message | `usercommands.py`, `tui.py` | `/skills` lists the skills |
@@ -138,3 +141,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 5. A model request that is abandoned before the service has answered (Ctrl-C, or a prompt-cache refresh whose command
    has ended) is given up at once, but its connection closes only at the read timeout (at most 30 s for a refresh).
    Python closes the socket immediately.
+6. For a name with several addresses, the port finds the address that answers with a connection of its own and then
+   connects to it again, because ureq takes no connected socket. Python uses the winning connection itself.
+7. The sidebar's full lists in `freehand app` are read from memory, not in pages, and the arrow keys do not move through
+   them. Conversations outside a project stand under "No project", after the projects.
