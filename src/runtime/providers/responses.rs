@@ -237,9 +237,14 @@ impl Provider for Responses {
                 }
                 "message" if it.get("role").and_then(Value::as_str) == Some("user") => kept.push(it.clone()),
                 "message" => {
-                    kept.push(json!({"type": "message", "role": it.get("role").cloned().unwrap_or(json!("assistant")),
-                                     "id": it.get("id").cloned().unwrap_or(Value::Null),
-                                     "content": it.get("content").cloned().unwrap_or(json!([]))}));
+                    let mut message = json!({"type": "message",
+                        "role": it.get("role").cloned().unwrap_or(json!("assistant")),
+                        "id": it.get("id").cloned().unwrap_or(Value::Null),
+                        "content": it.get("content").cloned().unwrap_or(json!([]))});
+                    if let Some(phase) = it.get("phase").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                        message["phase"] = json!(phase);
+                    }
+                    kept.push(message);
                     text += &text_of(it.get("content").unwrap_or(&Value::Null));
                 }
                 "function_call" => kept.push(pick(it, &["type", "id", "call_id", "name", "arguments"])),
@@ -385,6 +390,24 @@ mod tests {
         assert_eq!(calls[0].arguments, "{}");
         let (kept, _, _) = Responses.digest(&resp, false);
         assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn digest_keeps_the_phase_of_a_message_when_there_is_one() {
+        let message = |phase: Value| {
+            json!({"type": "message", "role": "assistant", "id": "m", "phase": phase,
+            "content": [{"type": "output_text", "text": "x"}]})
+        };
+        let phases = [json!("commentary"), json!("final_answer"), Value::Null, json!("")];
+        let resp = json!({"output": phases.map(message)});
+        let (kept, _, text) = Responses.digest(&resp, true);
+        assert_eq!(text, "xxxx");
+        let got: Vec<Option<&Value>> = kept.iter().map(|m| m.get("phase")).collect();
+        assert_eq!(got, [Some(&json!("commentary")), Some(&json!("final_answer")), None, None]);
+        let keys: Vec<&String> = kept[0].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["type", "role", "id", "content", "phase"], "the key order of the Python transcript");
+        let sent = sendable(&kept);
+        assert_eq!((sent[0].get("id"), &sent[0]["phase"]), (None, &json!("commentary")));
     }
 
     #[test]
