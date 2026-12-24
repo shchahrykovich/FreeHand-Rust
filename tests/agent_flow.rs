@@ -1465,3 +1465,23 @@ fn the_aimlapi_preset_signs_in_with_its_own_key_and_address() {
     let at = |name: &str| names.iter().position(|n| *n == name);
     assert_eq!(at("aimlapi"), at("openrouter").map(|i| i + 1));
 }
+
+#[test]
+fn a_resumed_session_given_a_model_gets_that_models_context_window() {
+    // Upstream #934: the status line and compaction went on with the window the session was saved with.
+    let fake = serve(vec![responses_text("first"), responses_call("c1", "true"), responses_text("second")]);
+    let config = json!({"model": "gpt-6.1-sol", "context_window": 500000});
+    let (_tmp, root) = session(&fake, config, "task");
+    assert_eq!(agent(&root).run().unwrap(), 0);
+    let overrides = json!({"model": "gpt-6-sol"}).as_object().unwrap().clone();
+    let (rc, reply) = freehand::cli::run_headless(&root, false, Some("again"), &overrides);
+    assert_eq!((rc, reply.as_str()), (0, "second"));
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs[2].body["model"], "gpt-6-sol");
+    let notes: Vec<Value> =
+        reqs[2].body["input"].as_array().unwrap().iter().filter(|i| i["role"] == "developer").cloned().collect();
+    assert!(notes[0].to_string().contains(" / 500,000 tokens"), "the first run's note stays: {notes:?}");
+    assert!(notes.last().unwrap().to_string().contains(" / 272,000 tokens"), "{notes:?}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["model"], "gpt-6.1-sol", "for this run only");
+}

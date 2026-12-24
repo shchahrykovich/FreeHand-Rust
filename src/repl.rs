@@ -144,11 +144,9 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
             let flags: Vec<String> = bound.iter().map(|k| format!("--{}", k.replace('_', "-"))).collect();
             eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
         }
-        for (k, v) in overrides {
-            if !bound.contains(&k.as_str()) {
-                app.agent.cfg.insert(k, v); // model and effort apply to it, without becoming defaults
-            }
-        }
+        // model and effort apply to it, without becoming defaults
+        let kept = overrides.into_iter().filter(|(k, _)| !bound.contains(&k.as_str())).collect();
+        session::apply_run_overrides(&mut app.agent.cfg, kept);
     }
     app.run(args.first.clone())
 }

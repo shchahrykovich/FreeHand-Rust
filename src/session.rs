@@ -785,6 +785,19 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
     changed
 }
 
+/// Apply --model and --effort to a resumed session's config for this run. A new model brings its own context window and
+/// output limits, as /model and a new session give it, so the context meter and compaction follow the model in use
+/// rather than the one the session was saved with.
+pub fn apply_run_overrides(config: &mut Map<String, Value>, overrides: Map<String, Value>) {
+    if let Some(model) = overrides.get("model").and_then(Value::as_str) {
+        let mut wanted = config.clone();
+        wanted.extend(overrides.clone());
+        config.extend(model_changes(&wanted, model));
+    }
+    // Last, so that an explicit --effort wins over the model's own.
+    config.extend(overrides);
+}
+
 /// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
 pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Map<String, Value> {
     let settings = load_settings();
@@ -1817,6 +1830,31 @@ pub mod tests {
             save_setting("instruction_fallbacks", json!("RULES.md")).unwrap();
             std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
             assert_eq!(names(&dir), ["CLAUDE.md"], "a value that is not a list means the default");
+        });
+    }
+
+    #[test]
+    fn overrides_of_a_resumed_session_bring_the_models_own_limits() {
+        with_home(|_| {
+            let config = |options: Value| {
+                let c = json!({"model": "gpt-6.1-sol", "context_window": 500000, "reasoning_effort": "medium",
+                               "model_defaults": {}, "model_options": options});
+                c.as_object().unwrap().clone()
+            };
+            let apply = |options: Value, overrides: Value| {
+                let mut c = config(options);
+                apply_run_overrides(&mut c, overrides.as_object().unwrap().clone());
+                (c["model"].clone(), c["context_window"].clone(), c["reasoning_effort"].clone())
+            };
+            let small = json!("gpt-6-sol");
+            assert_eq!(apply(json!({}), json!({"model": small})), (small.clone(), json!(272000), json!("medium")));
+            let options = json!({"gpt-6-sol": {"context_window": 120000, "reasoning_effort": "low"}});
+            let own = apply(options.clone(), json!({"model": small}));
+            assert_eq!(own, (small.clone(), json!(120000), json!("low")), "the window configured for the model");
+            let both = apply(options, json!({"model": small, "reasoning_effort": "max"}));
+            assert_eq!(both, (small, json!(120000), json!("max")), "an explicit effort is kept");
+            let effort = apply(json!({}), json!({"reasoning_effort": "max"}));
+            assert_eq!(effort, (json!("gpt-6.1-sol"), json!(500000), json!("max")), "the window stays");
         });
     }
 

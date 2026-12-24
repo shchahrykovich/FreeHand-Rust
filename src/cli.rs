@@ -439,7 +439,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             if let Err(e) = agent.start() {
                 return (2, e);
             }
-            agent.cfg.extend(overrides.clone());
+            session::apply_run_overrides(&mut agent.cfg, overrides.clone());
             if let Some(problem) = session::credentials_problem(&agent.cfg) {
                 if let Some(ev) = &events {
                     ev.lock().unwrap().emit(&json!({"type": "result", "status": "error", "summary": problem,
