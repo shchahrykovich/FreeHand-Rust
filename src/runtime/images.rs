@@ -181,6 +181,19 @@ fn edit_tokens(value: &Value, out: &mut Vec<(char, String)>) {
     }
 }
 
+/// A user message of images with optional text, whatever the length of the text and whether the image is new.
+pub fn image_message(item: &Value) -> bool {
+    if item.get("role").and_then(Value::as_str) != Some("user")
+        || !matches!(item.get("type"), None | Some(Value::Null))
+            && item.get("type").and_then(Value::as_str) != Some("message")
+    {
+        return false;
+    }
+    let mut parts = vec![];
+    edit_tokens(item.get("content").unwrap_or(&Value::Null), &mut parts);
+    parts.iter().any(|t| t.0 == 'i') && parts.iter().all(|t| t.0 == 'i' || t.0 == 't')
+}
+
 /// When an edit only puts images into the transcript, the way the prompt tells the model to view one, the new
 /// images' sizes; None when it changed anything else.
 pub fn viewed_images(before: &Value, after: &Value) -> Option<Vec<Value>> {

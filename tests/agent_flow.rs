@@ -1485,3 +1485,126 @@ fn a_resumed_session_given_a_model_gets_that_models_context_window() {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(root.join("config.json")).unwrap()).unwrap();
     assert_eq!(saved["model"], "gpt-6.1-sol", "for this run only");
 }
+
+/// A response of a reasoning item with this number and a command.
+fn reasoned_call(n: usize, command: &str) -> Vec<Value> {
+    let args = json!({"command": command, "description": "Run a test command"}).to_string();
+    vec![
+        json!({"type": "reasoning", "id": format!("rs_{n}"), "summary": [], "encrypted_content": format!("enc_{n}")}),
+        json!({"type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"), "name": "bash",
+               "arguments": args}),
+    ]
+}
+
+fn responses_reply(output: Vec<Value>, removed: Option<&str>) -> Reply {
+    let mut events: Vec<Value> = output
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| json!({"type": "response.output_item.done", "output_index": i, "item": item}))
+        .collect();
+    let mut response = json!({"status": "completed", "model": "gpt-6.1-sol", "usage": usage()});
+    if let Some(id) = removed {
+        response["input_transformations"] =
+            json!([{"type": "reasoning", "id": id, "action": "removed", "reason": "prefix_mismatch"}]);
+    }
+    events.push(json!({"type": "response.completed", "response": response}));
+    Reply::Sse(sse(&events))
+}
+
+/// A command that changes transcript.json with this Python statement; `t` is the transcript.
+fn edit_transcript(statement: &str) -> String {
+    format!(
+        "python3 -c \"import json, os; p = os.environ['FREEHAND_SESSION'] + '/transcript.json'; \
+         t = json.load(open(p)); {statement}; json.dump(t, open(p, 'w'))\""
+    )
+}
+
+#[test]
+fn an_image_the_model_appends_goes_after_the_output_of_its_turn() {
+    // Upstream #237: the image went before this turn's reasoning, which was then no longer valid for its prefix.
+    let view = edit_transcript(&format!(
+        "t['items'].append({{'role': 'user', 'content': [{{'type': 'input_image', 'image_url': \
+         'data:image/png;base64,{PNG_B64}'}}]}})"
+    ));
+    let fake = serve(vec![
+        responses_reply(reasoned_call(1, &view), None),
+        responses_reply(reasoned_call(2, &view), None),
+        responses_text("seen"),
+    ]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "look");
+    let mut a = agent(&root);
+    assert_eq!(a.run().unwrap(), 0);
+    assert_eq!(a.meta["transcript_edits"], 2);
+    let reqs = fake.requests.lock().unwrap().clone();
+    let inputs: Vec<&Vec<Value>> = reqs.iter().map(|r| r.body["input"].as_array().unwrap()).collect();
+    assert_eq!(inputs.len(), 3);
+    for (n, pair) in inputs.windows(2).enumerate() {
+        let (before, sent) = (pair[0], pair[1]);
+        assert_eq!(&sent[..before.len()], &before[..], "the earlier request is a prefix of this one");
+        let new = &sent[before.len()..];
+        assert_eq!(new[0]["encrypted_content"], format!("enc_{}", n + 1));
+        assert_eq!((&new[1]["type"], &new[2]["type"]), (&json!("function_call"), &json!("function_call_output")));
+        assert_eq!(new[3]["content"][0]["type"], "input_image");
+    }
+}
+
+#[test]
+fn the_order_of_an_added_image_depends_on_the_edit_not_on_its_caption() {
+    for (length, edit) in [(400, "append"), (401, "append"), (10, "mixed"), (10, "rewrite")] {
+        let fake = serve(vec![]);
+        let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+        let mut a = agent(&root);
+        a.start().unwrap();
+        let first = json!({"role": "user", "content": "check the screenshot"});
+        a.items = vec![first.clone()];
+        a.save_transcript(true).unwrap();
+        let tail = json!({"type": "reasoning", "id": "rs_1"});
+        a.items.push(tail.clone());
+        let image = json!({"role": "user", "content": [{"type": "input_text", "text": "x".repeat(length)},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]});
+        let note = json!({"role": "user", "content": "separate message"});
+        let edited = match edit {
+            "append" => vec![first.clone(), image.clone()],
+            "mixed" => vec![first.clone(), note, image.clone()],
+            _ => vec![note, image.clone()],
+        };
+        std::fs::write(root.join("transcript.json"), json!({"items": edited}).to_string()).unwrap();
+        a.load_transcript_if_edited("mid-turn");
+        if edit == "append" {
+            assert_eq!(a.items, [first, tail, image], "{length}");
+            assert!(!a.notes[0].contains("were appended after them"), "{}", a.notes[0]);
+            let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+            let event: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+            assert_eq!(event["viewed"].is_null(), length > 400);
+        } else {
+            assert_eq!(a.items, [edited, vec![tail]].concat(), "{edit}");
+            assert!(a.notes[0].contains("the 1 items of the current turn were appended after them"));
+        }
+    }
+}
+
+#[test]
+fn reasoning_the_api_removed_is_not_sent_again() {
+    // Upstream #957: after an edit the API leaves out reasoning and says so; each later call sent it again.
+    for empty in [false, true] {
+        let shorten = edit_transcript("t['items'][0]['content'] = [{'type': 'input_text', 'text': 'short task'}]");
+        let second = if empty { vec![] } else { reasoned_call(1, "true") };
+        let fake = serve(vec![
+            responses_reply(reasoned_call(0, &shorten), None),
+            responses_reply(second, Some("rs_0")),
+            responses_reply(reasoned_call(2, "true"), None),
+            responses_text("finished"),
+        ]);
+        let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "a long task");
+        assert_eq!(agent(&root).run().unwrap(), 0);
+        let reasoning = |r: &Req| -> Vec<String> {
+            let input = r.body["input"].as_array().unwrap();
+            input.iter().filter_map(|i| i["encrypted_content"].as_str().map(str::to_string)).collect()
+        };
+        let sent: Vec<Vec<String>> = fake.requests.lock().unwrap().iter().map(reasoning).collect();
+        let kept: &[&str] = if empty { &[] } else { &["enc_1"] };
+        assert_eq!(sent, [&[][..], &["enc_0"], kept, &[kept, &["enc_2"]].concat()], "empty reply: {empty}");
+        assert!(!transcript(&root).iter().any(|i| i["id"] == "rs_0"));
+        assert!(journal_kinds(&root).contains(&"input_transformations".to_string()));
+    }
+}

@@ -1043,8 +1043,8 @@ each got an error result. Re-run them if still needed."
         Ok(())
     }
 
-    /// Adopt an edited transcript.json. Items appended since the file was written (this turn's output and tool
-    /// results, when the edit happened mid-turn through bash) are kept after the edited items.
+    /// Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit follows
+    /// that output, so it preserves the conversation prefix of reasoning already generated.
     pub fn load_transcript_if_edited(&mut self, when: &str) {
         let raw = match std::fs::read(self.h.join("transcript.json")) {
             Ok(r) => r,
@@ -1071,13 +1071,22 @@ each got an error result. Re-run them if still needed."
         let turn = ival(&self.meta, "turn");
         self.trace.edit(turn, when, &old, &items);
         let n_items = items.len();
-        self.items = items.clone();
-        self.items.extend(tail.iter().cloned());
+        let extra = items.get(before..).unwrap_or_default();
+        let append_view = when == "mid-turn"
+            && !extra.is_empty()
+            && items[..before] == old[..]
+            && extra.iter().all(images::image_message);
+        if append_view {
+            self.items.extend(extra.iter().cloned());
+        } else {
+            self.items = items.clone();
+            self.items.extend(tail.iter().cloned());
+        }
         self.transcript_sha = digest;
         self.edited_pending = true;
         let edits = ival(&self.meta, "transcript_edits") + 1;
         self.meta.insert("transcript_edits".into(), json!(edits));
-        let kept = if tail.is_empty() {
+        let kept = if tail.is_empty() || append_view {
             String::new()
         } else {
             format!("; the {} items of the current turn were appended after them", tail.len())
@@ -2650,11 +2659,20 @@ because waiting does not start a server"),
             let keep = self.cfg.get("keep_reasoning_items").map(|v| truthy(Some(v))).unwrap_or(true);
             let (new_items, calls, reply) = self.provider.digest(&resp, keep);
             let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
+            if truthy(resp.get("input_transformations")) {
+                // reasoning/thinking blocks the API dropped (e.g. after edits)
+                self.journal("input_transformations", json!({"entries": resp["input_transformations"]}));
+            }
+            let transformations = resp.get("input_transformations").and_then(Value::as_array).cloned();
             if calls.is_empty() && reply.trim().is_empty() && !incomplete {
                 // A completed request can still contain no answer. Retry without adding empty assistant turns.
                 empty_replies += 1;
                 self.items
                     .extend(new_items.into_iter().filter(|it| it.get("role").and_then(Value::as_str) == Some("user")));
+                if let Some(entries) = &transformations {
+                    // No new reasoning was kept, but the retry must honor input removals.
+                    self.provider.prune_transformations(&mut self.items, entries, &[]);
+                }
                 self.save_transcript(true)?;
                 self.save_meta();
                 if empty_replies >= 3 {
@@ -2681,6 +2699,11 @@ because waiting does not start a server"),
             if let Some(p) = progress.as_mut() {
                 p.observe(&reply);
             }
+            let new_reasoning: Vec<String> = new_items
+                .iter()
+                .filter(|it| it.get("type").and_then(Value::as_str) == Some("reasoning"))
+                .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
             self.items.extend(new_items);
             if incomplete {
                 self.notes.push(format!(
@@ -2690,9 +2713,6 @@ because waiting does not start a server"),
             }
             if !reply.is_empty() {
                 self.journal("assistant", json!({"text": reply}));
-            }
-            if truthy(resp.get("input_transformations")) {
-                self.journal("input_transformations", json!({"entries": resp["input_transformations"]}));
             }
             let n_calls = calls.len();
             for (k, call) in calls.into_iter().enumerate() {
@@ -2738,6 +2758,9 @@ because waiting does not start a server"),
                 self.observe("tool_end", json!({"name": name, "args": args, "result": result}));
             }
             self.load_transcript_if_edited("mid-turn"); // edited through bash during this turn: keep the edit
+            if let Some(entries) = &transformations {
+                self.provider.prune_transformations(&mut self.items, entries, &new_reasoning);
+            }
             self.flush_notes(); // so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line").map(|v| truthy(Some(v))).unwrap_or(true) {
                 let line = self.status_line();

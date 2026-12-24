@@ -305,6 +305,20 @@ impl Provider for Responses {
         before - items.len()
     }
 
+    fn prune_transformations(&self, items: &mut Vec<Value>, entries: &[Value], keep_ids: &[String]) -> usize {
+        let removed: std::collections::HashSet<&str> = entries
+            .iter()
+            .filter(|e| ty(e) == "reasoning" && e.get("action").and_then(Value::as_str) == Some("removed"))
+            .filter_map(|e| e.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty() && !keep_ids.iter().any(|k| k == id))
+            .collect();
+        let before = items.len();
+        items.retain(|it| {
+            ty(it) != "reasoning" || !it.get("id").and_then(Value::as_str).is_some_and(|id| removed.contains(id))
+        });
+        before - items.len()
+    }
+
     fn send(
         &self,
         req: &mut Request,
@@ -408,6 +422,32 @@ mod tests {
         assert_eq!(keys, ["type", "role", "id", "content", "phase"], "the key order of the Python transcript");
         let sent = sendable(&kept);
         assert_eq!((sent[0].get("id"), &sent[0]["phase"]), (None, &json!("commentary")));
+    }
+
+    #[test]
+    fn only_the_reasoning_the_api_removed_is_pruned() {
+        let reasoning = |id: &str| json!({"type": "reasoning", "id": id, "encrypted_content": "e"});
+        let mut items = vec![
+            json!({"type": "message", "role": "user", "content": []}),
+            reasoning("rs_org"),
+            reasoning("rs_pfx"),
+            reasoning("rs_keep"),
+            reasoning("rs_new"),
+            json!({"type": "reasoning", "encrypted_content": "no id"}),
+            json!({"type": "message", "role": "assistant", "id": "rs_org", "content": []}),
+        ];
+        let entries = [
+            json!({"type": "reasoning", "id": "rs_org", "action": "removed", "reason": "organization_mismatch"}),
+            json!({"type": "reasoning", "id": "rs_pfx", "action": "removed", "reason": "prefix_mismatch"}),
+            json!({"type": "reasoning", "id": "rs_keep", "action": "kept"}),
+            json!({"type": "reasoning", "id": "rs_new", "action": "removed"}),
+            json!({"type": "message", "id": "rs_org", "action": "removed"}),
+            json!({"type": "reasoning", "id": "", "action": "removed"}),
+            json!("malformed"),
+        ];
+        assert_eq!(Responses.prune_transformations(&mut items, &entries, &["rs_new".into()]), 2);
+        let left: Vec<Option<&str>> = items.iter().map(|i| i.get("id").and_then(Value::as_str)).collect();
+        assert_eq!(left, [None, Some("rs_keep"), Some("rs_new"), None, Some("rs_org")]);
     }
 
     #[test]
