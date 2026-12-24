@@ -1404,9 +1404,11 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     dirs.extend(cwd.ancestors().skip(1).filter(|p| p.starts_with(&root)).map(Path::to_path_buf));
     let mut found = vec![];
     let defaults = || INSTRUCTION_FALLBACKS.iter().map(|n| json!(n)).collect::<Vec<_>>();
-    let fallbacks = match load_settings().get("instruction_fallbacks") {
-        Some(Value::Array(a)) => a.clone(),
-        _ => defaults(),
+    let fallbacks = match read_settings().map(|s| s.get("instruction_fallbacks").cloned()) {
+        Ok(Some(Value::Array(a))) => a,
+        Ok(_) => defaults(),
+        // An unreadable setting may have disabled optional instructions. AGENTS.md still applies.
+        Err(_) => vec![],
     };
     let mut names = vec!["AGENTS.md".to_string()];
     for n in fallbacks.iter().filter_map(Value::as_str) {
@@ -1815,6 +1817,22 @@ pub mod tests {
             save_setting("instruction_fallbacks", json!("RULES.md")).unwrap();
             std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
             assert_eq!(names(&dir), ["CLAUDE.md"], "a value that is not a list means the default");
+        });
+    }
+
+    #[test]
+    fn unreadable_settings_leave_out_the_optional_instructions_but_not_agents_md() {
+        with_home(|home| {
+            let dir = home.join("proj");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("CLAUDE.md"), "claude rules").unwrap();
+            save_setting("instruction_fallbacks", json!([])).unwrap();
+            std::fs::write(settings_path(), "{broken").unwrap();
+            assert!(project_files(&dir).is_empty(), "the setting may have turned CLAUDE.md off");
+            std::fs::write(dir.join("AGENTS.md"), "project rules").unwrap();
+            assert_eq!(project_files(&dir).len(), 1);
+            let block = context_block(&dir, 40000, true);
+            assert!(block.contains("project rules") && !block.contains("claude rules"), "{block}");
         });
     }
 
