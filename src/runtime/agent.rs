@@ -513,6 +513,13 @@ impl Shared {
     }
 }
 
+/// A tool that asks the person. Only an interface that can collect answers installs it (`Agent::user_input`).
+pub trait UserInput: Send + Sync {
+    fn spec(&self) -> Value;
+    /// The result for the model. An error other than `Cancelled` is shown to the model as the tool's failure.
+    fn call(&self, args: &Value, shared: &Shared) -> Result<String, TurnError>;
+}
+
 pub type Observer = Box<dyn FnMut(&str, &Value) + Send>;
 
 /// The summary request of compaction: its own items, prompt, tools and settings over the agent's transports.
@@ -566,6 +573,8 @@ pub struct Agent {
     pub login_hint: String,
     pub user: String,
     pub provider: Arc<dyn Provider>,
+    /// Set before `start`, which writes the prompt for it.
+    pub user_input: Option<Arc<dyn UserInput>>,
     req: Option<i64>,
     summary: String,
     pending_summaries: Vec<String>,
@@ -785,6 +794,7 @@ impl Agent {
             login_hint: "`freehand login`".into(),
             user,
             provider: providers::get(None).expect("the default provider"),
+            user_input: None,
             req: None,
             summary: String::new(),
             pending_summaries: vec![],
@@ -799,7 +809,11 @@ impl Agent {
     }
 
     pub fn tools(&self) -> Vec<Value> {
-        tool_specs(&self.user, self.interactive)
+        let mut specs = tool_specs(&self.user, self.interactive);
+        if self.interactive {
+            specs.extend(self.user_input.iter().map(|u| u.spec()));
+        }
+        specs
     }
 
     pub fn model(&self) -> String {
@@ -913,6 +927,9 @@ impl Agent {
         self.prompt = raw
             .replace("{transcript_path}", &self.h.join("transcript.json").to_string_lossy())
             .replace("{image_part}", self.provider.image_part());
+        if self.interactive && self.user_input.is_some() {
+            self.prompt = self.prompt.replacen("Tool: bash.", "Tools: bash, request_user_input.", 1);
+        }
         if self.cfg.get("progress_updates") == Some(&json!(true)) {
             self.prompt.push_str(progress::PROMPT);
         }
@@ -2458,7 +2475,13 @@ because waiting does not start a server"),
     /// replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
     /// condition is reached.
     pub fn run_turn(&mut self, interactive: bool) -> Result<(String, String), TurnError> {
-        self.interactive = interactive;
+        // A session can move between an interactive interface and a headless script.
+        if self.interactive != interactive {
+            self.interactive = interactive;
+            if self.user_input.is_some() {
+                self.load_prompt();
+            }
+        }
         let start_turn = ival(&self.meta, "turn");
         let mut empty_replies = 0;
         let mut progress = if self.cfg.get("progress_updates") == Some(&json!(true)) {
@@ -2738,8 +2761,16 @@ because waiting does not start a server"),
                 };
                 self.observe("tool_start", json!({"name": name, "args": args, "output": output}));
                 if result.is_none() {
-                    result = Some(if name == "bash" {
-                        match self.tool_bash(&args, k) {
+                    let asks = self.user_input.clone().filter(|_| interactive && name == "request_user_input");
+                    let ran = match asks {
+                        _ if name == "bash" => Some(self.tool_bash(&args, k)),
+                        Some(user) => Some(user.call(&args, &self.shared).inspect(|r| {
+                            self.journal("tool_result", json!({"tool": name, "result": r}));
+                        })),
+                        None => None,
+                    };
+                    result = Some(match ran {
+                        Some(ran) => match ran {
                             Ok(r) => r,
                             Err(TurnError::Cancelled) => return Err(TurnError::Cancelled),
                             Err(e) => {
@@ -2748,9 +2779,8 @@ because waiting does not start a server"),
                                 self.journal("tool_error", json!({"tool": name, "error": util::clip(&r, 3000)}));
                                 r
                             }
-                        }
-                    } else {
-                        format!("unknown tool {name}")
+                        },
+                        None => format!("unknown tool {name}"),
                     });
                 }
                 let result = result.unwrap_or_default();

@@ -7,6 +7,7 @@
 
 use crate::cli::record_message;
 use crate::conversation::Conversation;
+use crate::questions::Questions;
 use crate::render;
 use crate::runtime::agent::{Agent, Shared, TurnError};
 use crate::runtime::providers::RESPONSES;
@@ -93,6 +94,8 @@ pub struct Chat {
     pub queued: Vec<String>,
     /// Queued messages of a turn that ended without taking them, for the message box.
     pub returned: Vec<String>,
+    /// What the model asked the person and has no answer to yet.
+    pub questions: Arc<Questions>,
     /// When the running turn started (seconds since the epoch).
     pub started: Option<f64>,
     agent: Option<Agent>,
@@ -126,6 +129,7 @@ impl Chat {
             title: String::new(),
             queued: vec![],
             returned: vec![],
+            questions: Arc::default(),
             started: None,
             agent: None,
             shared: None,
@@ -156,6 +160,8 @@ impl Chat {
         let mut agent = Agent::new(dir).map_err(|e| e.to_string())?;
         agent.log_to_stderr = false;
         agent.login_hint = "Settings › Sign in".into();
+        let questions = Arc::new(Questions::default());
+        agent.user_input = Some(questions.clone());
         agent.start()?;
         let info = session::info(dir);
         let cwd = info.as_ref().and_then(|i| i.cwd()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
@@ -173,6 +179,7 @@ impl Chat {
             title,
             queued: vec![],
             returned: vec![],
+            questions,
             started: None,
             shared: Some(agent.shared.clone()),
             agent: Some(agent),
@@ -241,6 +248,7 @@ impl Chat {
         self.conv.sent(text, false);
         self.started = Some(util::now());
         self.notify = Some(notify.clone());
+        self.questions.on_change(notify.clone());
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
         let wake = notify.clone();
@@ -259,11 +267,32 @@ impl Chat {
         Ok(())
     }
 
-    /// Stop the running turn; the command it runs is killed.
+    /// Stop the running turn; the command it runs is killed, and its questions are dismissed.
     pub fn stop(&self) {
         if let (true, Some(shared)) = (self.busy(), &self.shared) {
             shared.cancel();
+            self.questions.clear();
         }
+    }
+
+    /// Answer the model's questions, or skip them (None). An answer the model does not wait for goes to it as a
+    /// message: into the running turn, or as the start of a new one.
+    pub fn answer(&mut self, id: &str, answers: Option<Vec<String>>, notify: Notify) -> Result<(), String> {
+        if self.busy() && self.shared.as_ref().is_some_and(|s| s.is_cancelled()) {
+            return Err("This turn is stopping.".into());
+        }
+        if let Some((request, text)) = self.questions.answer(id, answers.as_deref())? {
+            if let Err(e) = self.send(&text, notify) {
+                self.questions.restore(request);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The model works on nothing until the person answers.
+    pub fn waits_for_answer(&self) -> bool {
+        self.busy() && self.questions.pending().iter().any(|q| q.wait)
     }
 
     /// Sent after the model's last step: the first waiting message starts the next turn, which takes the others too.
@@ -302,6 +331,7 @@ impl Chat {
                 Err(TryRecvError::Empty) => return changed,
                 Err(TryRecvError::Disconnected) => {
                     self.rx = None;
+                    self.questions.clear();
                     self.conv.finished("error", "the turn stopped unexpectedly", util::now());
                     return true;
                 }

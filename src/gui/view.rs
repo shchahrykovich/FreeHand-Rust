@@ -4,6 +4,7 @@
 use super::icons;
 use super::md;
 use super::models;
+use super::questions;
 use super::theme::{self, Palette};
 use crate::chat::{Chat, EFFORTS};
 use crate::conversation::{Entry, Step, Work};
@@ -25,6 +26,8 @@ pub const COLUMN: f32 = 760.0;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Send(String),
+    /// Answers to a request of the model's, by its id; None skips it.
+    Answer(String, Option<Vec<String>>),
     Stop,
     Model(String),
     Effort(String),
@@ -75,7 +78,7 @@ pub fn column<R>(ui: &mut Ui, pad: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// A row of text cut to one line with "…".
-fn line(text: &str, font: egui::FontId, color: Color32, width: f32) -> LayoutJob {
+pub fn line(text: &str, font: egui::FontId, color: Color32, width: f32) -> LayoutJob {
     let mut job = LayoutJob::single_section(text.to_string(), TextFormat::simple(font, color));
     job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
     job
@@ -98,6 +101,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
     let chat = s.chat;
     let key = chat.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let busy = chat.busy();
+    let doing = if chat.waits_for_answer() { "Waiting for your answer" } else { "Working" };
     ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt(("conv", &key)).show(ui, |ui| {
         column(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -120,7 +124,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                     }
                     Entry::Work(w) => {
                         ended = w.ended;
-                        work(ui, w, Id::unique(("work", &key, i)), s.thinking, s.now, &p);
+                        work(ui, w, Id::unique(("work", &key, i)), &s, doing, &p);
                     }
                     Entry::Reply(text) => {
                         ui.add_space(12.0);
@@ -141,7 +145,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
             }
             if busy && !matches!(entries.last(), Some(Entry::Work(_))) {
                 let secs = chat.started.map(|t| (s.now - t).max(0.0) as i64).unwrap_or(0);
-                working(ui, &format!("Working · {secs}s"), &p);
+                working(ui, &format!("{doing} · {secs}s"), &p);
             }
             for q in &chat.queued {
                 ui.add_space(18.0);
@@ -251,7 +255,8 @@ fn reply_foot(ui: &mut Ui, text: &str, dir: Option<PathBuf>, ended: Option<f64>,
 
 /// A turn's work (`.turn`): one line, "Worked for 22s ›", that opens onto its steps. While the model works the
 /// steps are shown, with "Working · 3s" under them.
-fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
+fn work(ui: &mut Ui, w: &Work, id: Id, s: &Shown, doing: &str, p: &Palette) {
+    let (thinking, now) = (s.thinking, s.now);
     let running = w.ended.is_none();
     ui.add_space(12.0);
     let mut open = running || ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
@@ -283,7 +288,7 @@ fn work(ui: &mut Ui, w: &Work, id: Id, thinking: &str, now: f64, p: &Palette) {
         if running {
             steps(ui);
             let secs = (now - w.started).max(0.0) as i64;
-            working(ui, &format!("Working · {secs}s"), p);
+            working(ui, &format!("{doing} · {secs}s"), p);
         } else {
             ScrollArea::vertical()
                 .id_salt(id.with("body"))
@@ -326,9 +331,15 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
                 ui.add_space(4.0);
             }
             Step::Command { description, command, output, status } => {
-                if let Some(dot) = command_step(ui, description, command, output, status.as_deref(), id.with(k), p) {
-                    dots.push(dot);
-                }
+                let failed = status.as_deref().is_some_and(|s| !s.is_empty() && !s.starts_with("exit 0"));
+                let shown = ToolStep { description, command, output, status: status.as_deref(), failed };
+                dots.push(tool_step(ui, shown, id.with(k), p));
+            }
+            Step::Question { title, answer, status } => {
+                let failed = matches!(status.as_deref(), Some("" | "stopped"));
+                let shown =
+                    ToolStep { description: title, command: "", output: answer, status: status.as_deref(), failed };
+                dots.push(tool_step(ui, shown, id.with(k), p));
             }
             Step::Event { text, warn } => {
                 ui.add_space(4.0);
@@ -348,18 +359,19 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
     }
 }
 
-/// A command (`.step`): a dot, what it does, its time; opened, the command and its output.
-fn command_step(
-    ui: &mut Ui,
-    description: &str,
-    command: &str,
-    output: &str,
-    status: Option<&str>,
-    id: Id,
-    p: &Palette,
-) -> Option<egui::Pos2> {
+struct ToolStep<'a> {
+    description: &'a str,
+    command: &'a str,
+    output: &'a str,
+    status: Option<&'a str>,
+    failed: bool,
+}
+
+/// A command or a question (`.step`): a dot, what it does, its time; opened, the command and its output. Returns
+/// where the dot is.
+fn tool_step(ui: &mut Ui, step: ToolStep, id: Id, p: &Palette) -> egui::Pos2 {
+    let ToolStep { description, command, output, status, failed } = step;
     let running = status.is_none();
-    let failed = status.is_some_and(|s| !s.is_empty() && !s.starts_with("exit 0"));
     let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     ui.add_space(2.0);
     let width = ui.available_width();
@@ -418,14 +430,16 @@ fn command_step(
         ui.horizontal_top(|ui| {
             ui.add_space(18.0);
             ui.vertical(|ui| {
-                pre(ui, command, id.with("cmd"), p);
+                if !command.is_empty() {
+                    pre(ui, command, id.with("cmd"), p);
+                }
                 if !output.is_empty() {
                     pre(ui, output, id.with("out"), p);
                 }
             });
         });
     }
-    Some(dot)
+    dot
 }
 
 /// Text as the page's `.step pre`: small mono on the code colour, scrolled past 200 points.
@@ -465,6 +479,7 @@ pub fn composer_id() -> Id {
 pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList, actions: &mut Vec<Action>) {
     let p = theme::pal(ui);
     let busy = chat.busy();
+    questions::cards(ui, chat, actions);
     if let Some(problem) = chat.credentials_problem() {
         Frame::new()
             .fill(p.raised)

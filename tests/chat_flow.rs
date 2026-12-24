@@ -228,3 +228,149 @@ fn a_message_sent_during_the_last_step_starts_the_next_turn() {
         ]
     );
 }
+
+fn ask(extra: Value) -> Reply {
+    let mut args = json!({"questions": [{"title": "Export format?", "options": ["CSV", "JSON"]},
+                                        {"title": "File name?"}]});
+    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    Reply::Sse(sse(&[
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "function_call", "id": "fc",
+            "call_id": "ask_1", "name": "request_user_input", "arguments": args.to_string()}}),
+        json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}}),
+    ]))
+}
+
+/// Wait until the model has asked, and return the request's id.
+fn asked(chat: &mut Chat) -> String {
+    let t0 = Instant::now();
+    loop {
+        chat.poll();
+        if let Some(q) = chat.questions.pending().first() {
+            return q.id.clone();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no question");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The result the model got for the question it asked first.
+fn ask_result(fake: &Fake) -> String {
+    let reqs = fake.requests.lock().unwrap();
+    let input = reqs[1].body["input"].as_array().unwrap().clone();
+    let result = input.iter().find(|i| i["type"] == "function_call_output").unwrap();
+    result["output"].as_str().unwrap().to_string()
+}
+
+fn tool_names(r: &Req) -> Vec<String> {
+    r.body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+}
+
+fn texts(values: &[&str]) -> Option<Vec<String>> {
+    Some(values.iter().map(|v| v.to_string()).collect())
+}
+
+#[test]
+fn a_question_does_not_stop_the_model_and_a_late_answer_is_a_new_message() {
+    let fake = serve(vec![ask(json!({})), responses_text("Exporter ready."), responses_text("Using CSV.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    wait(&mut chat);
+    let id = asked(&mut chat);
+    assert_eq!(ask_result(&fake), format!("{{\"status\": \"pending\", \"request_id\": \"{id}\"}}"));
+    let first = fake.requests.lock().unwrap()[0].clone();
+    assert_eq!(tool_names(&first), ["bash", "request_user_input"]);
+    assert!(first.body["instructions"].as_str().unwrap().contains("Tools: bash, request_user_input."));
+
+    assert!(chat.answer(&id, texts(&["CSV"]), nothing()).is_err(), "one answer is missing");
+    chat.answer(&id, texts(&["CSV", " report.csv "]), nothing()).unwrap();
+    wait(&mut chat);
+    assert!(chat.questions.pending().is_empty());
+    assert!(chat.answer(&id, texts(&["JSON", "x"]), nothing()).is_err(), "it is answered once");
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    let last = reqs[2].body["input"].as_array().unwrap().last().unwrap().clone();
+    let reply = format!("Reply to {id}:\nExport format?\nCSV\nFile name?\nreport.csv");
+    assert_eq!((&last["role"], &last["content"][0]["text"]), (&json!("user"), &json!(reply)));
+
+    let e = &chat.conv.entries;
+    let Entry::Work(w) = &e[1] else { panic!("{e:?}") };
+    let step = Step::Question {
+        title: "Export format? · File name?".into(),
+        answer: "Sent to the conversation".into(),
+        status: Some("Asked".into()),
+    };
+    assert_eq!(w.steps, [step]);
+    let again = Chat::open(&chat.dir.clone().unwrap()).unwrap();
+    assert_eq!(untimed(&again.conv.entries), untimed(e), "the journal has it too");
+}
+
+#[test]
+fn a_question_that_waits_is_answered_only_by_its_answer() {
+    let fake = serve(vec![ask(json!({"wait": true})), responses_text("Done.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    let id = asked(&mut chat);
+    assert!(chat.waits_for_answer());
+    chat.send("Also add tests", nothing()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fake.requests.lock().unwrap().len(), 1, "a message is not an answer");
+    chat.answer(&id, texts(&["JSON", "größe.json"]), nothing()).unwrap();
+    wait(&mut chat);
+    let expected = format!(
+        "{{\"status\": \"answered\", \"request_id\": \"{id}\", \"answers\": [{{\"question\": \"Export format?\", \
+         \"answer\": \"JSON\"}}, {{\"question\": \"File name?\", \"answer\": \"größe.json\"}}]}}"
+    );
+    assert_eq!(ask_result(&fake), expected);
+    assert!(fake.requests.lock().unwrap()[1].body["input"].to_string().contains("Also add tests"));
+}
+
+#[test]
+fn a_wrong_question_is_an_error_for_the_model_and_a_question_can_be_skipped() {
+    let fake = serve(vec![ask(json!({"wait": "false"})), ask(json!({"wait": true})), responses_text("OK")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    let id = asked(&mut chat);
+    chat.answer(&id, None, nothing()).unwrap();
+    wait(&mut chat);
+    let error =
+        "request_user_input: the tool call failed (ValueError: expected questions and an optional boolean wait)";
+    assert_eq!(ask_result(&fake), error);
+    let last = fake.requests.lock().unwrap()[2].body["input"].to_string();
+    assert!(last.contains("skipped"), "{last}");
+    let again = Chat::open(&chat.dir.clone().unwrap()).unwrap();
+    assert_eq!(untimed(&again.conv.entries), untimed(&chat.conv.entries));
+}
+
+#[test]
+fn stopping_the_turn_dismisses_its_question() {
+    let fake = serve(vec![ask(json!({"wait": true}))]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    let id = asked(&mut chat);
+    chat.stop();
+    assert!(chat.answer(&id, texts(&["CSV", "stale.csv"]), nothing()).is_err());
+    wait(&mut chat);
+    assert!(chat.questions.pending().is_empty());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    let again = Chat::open(&chat.dir.clone().unwrap()).unwrap();
+    for conv in [&chat.conv, &again.conv] {
+        let Entry::Work(w) = &conv.entries[1] else { panic!("{:?}", conv.entries) };
+        assert!(matches!(&w.steps[0], Step::Question { status: Some(s), .. } if s == "stopped"), "{:?}", w.steps);
+    }
+}
+
+#[test]
+fn a_script_neither_sees_the_question_tool_nor_can_use_it() {
+    let fake = serve(vec![responses_text("Ready."), ask(json!({"wait": true})), responses_text("Done.")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    std::fs::write(root.join("prompt.md"), "Tool: bash.\n").unwrap();
+    let mut a = agent(&root);
+    a.user_input = Some(Arc::new(freehand::questions::Questions::default()));
+    a.start().unwrap();
+    a.submit("hello", vec![], true).unwrap();
+    a.submit_with("go on alone", vec![], true, false, |_| {}).unwrap();
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs[0].body["instructions"], "Tools: bash, request_user_input.\n");
+    assert_eq!((&reqs[1].body["instructions"], tool_names(&reqs[1])), (&json!("Tool: bash.\n"), vec!["bash".into()]));
+    assert!(reqs[2].body["input"].to_string().contains("unknown tool request_user_input"));
+}

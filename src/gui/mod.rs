@@ -7,6 +7,7 @@ mod icons;
 mod jobs;
 mod md;
 mod models;
+mod questions;
 mod store;
 mod theme;
 mod view;
@@ -217,11 +218,13 @@ impl App {
         (!c.is_loose() && (c.project || c.dir.is_none())).then(|| c.cwd.clone())
     }
 
-    /// Keep the conversations that are working or hold a draft, and the one shown; drop the others.
+    /// Keep the conversations that are working, hold a draft or ask something, and the one shown; drop the others.
     fn tidy(&mut self) {
         let shown = self.chat().dir.clone();
-        self.open
-            .retain(|o| o.chat.busy() || !o.draft.trim().is_empty() || (o.chat.dir.is_some() && o.chat.dir == shown));
+        self.open.retain(|o| {
+            let in_use = o.chat.busy() || !o.draft.trim().is_empty() || !o.chat.questions.pending().is_empty();
+            in_use || (o.chat.dir.is_some() && o.chat.dir == shown)
+        });
     }
 
     fn show(&mut self, o: Open) {
@@ -363,6 +366,11 @@ impl App {
             let i = self.current;
             match a {
                 Action::Send(text) => self.send(text),
+                Action::Answer(id, answers) => {
+                    if let Err(e) = self.open[i].chat.answer(&id, answers, self.notify.clone()) {
+                        self.say(e, true);
+                    }
+                }
                 Action::Stop => self.open[i].chat.stop(),
                 Action::Model(m) => {
                     if let Err(e) = self.open[i].chat.set_model(&m) {
@@ -477,12 +485,20 @@ impl App {
             .filter(|o| !o.draft.trim().is_empty() && !o.chat.busy())
             .filter_map(|o| o.chat.dir.clone())
             .collect();
+        // how many questions wait for the person in each conversation
+        let asked: HashMap<PathBuf, usize> = self
+            .open
+            .iter()
+            .filter_map(|o| Some((o.chat.dir.clone()?, o.chat.questions.pending())))
+            .map(|(dir, pending)| (dir, pending.iter().map(|r| r.questions.len()).sum()))
+            .collect();
         let now = util::now();
         let state = |r: &store::Row| RowState {
             current: current.as_deref() == Some(r.dir.as_path()),
             busy: busy.contains(&r.dir),
             unread: self.unread.contains(&r.dir),
             draft: drafts.contains(&r.dir),
+            questions: asked.get(&r.dir).copied().unwrap_or(0),
         };
         let foot = 44.0;
         // each list keeps its own place, so going back finds it again
@@ -1272,6 +1288,7 @@ struct RowState {
     busy: bool,
     unread: bool,
     draft: bool,
+    questions: usize,
 }
 
 #[derive(PartialEq)]
@@ -1487,14 +1504,12 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
             }
         });
     } else {
-        let age = store::age(now, row.asked);
-        ui.painter().text(
-            egui::pos2(rect.right() - 8.0, cy),
-            egui::Align2::RIGHT_CENTER,
-            age,
-            theme::font(11.5),
-            p.faint,
-        );
+        let (text, color) = match s.questions {
+            n if n > 0 && !s.current => (format!("{n} ?"), p.muted),
+            _ => (store::age(now, row.asked), p.faint),
+        };
+        let at = egui::pos2(rect.right() - 8.0, cy);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, text, theme::font(11.5), color);
     }
     if out.is_none() && r.clicked() {
         out = Some(Click::Open(row.dir.clone()));

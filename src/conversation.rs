@@ -5,6 +5,7 @@
 //! removed from its own context. A running turn is added event by event from the agent's observer. Nothing here
 //! draws: the window (src/gui) shows a `Conversation`, and the tests check it without a window.
 
+use crate::questions;
 use crate::render::{compaction_note, edit_note, viewed_note};
 use crate::session;
 use crate::util::truthy;
@@ -46,6 +47,15 @@ impl Work {
         }
     }
 
+    /// The work is over: what has no result was stopped.
+    fn stop_steps(&mut self) {
+        for step in &mut self.steps {
+            if let Step::Command { status: st @ None, .. } | Step::Question { status: st @ None, .. } = step {
+                *st = Some("stopped".into());
+            }
+        }
+    }
+
     pub fn commands(&self) -> usize {
         self.steps.iter().filter(|s| matches!(s, Step::Command { .. })).count()
     }
@@ -57,8 +67,24 @@ pub enum Step {
     Thought { title: String, body: String },
     /// A bash call. `status` is "exit 0, 0.4s" once it returned, None while it runs.
     Command { description: String, command: String, output: String, status: Option<String> },
+    /// Questions to the person. `status` is "Asked", "Answered" or "Skipped" once the call returned, "" when it
+    /// failed, None while the model waits.
+    Question { title: String, answer: String, status: Option<String> },
     /// A context edit, a retry or a compaction, as one line.
     Event { text: String, warn: bool },
+}
+
+/// The step of a tool call that has just started.
+fn tool_step(name: &str, args: &Value) -> Step {
+    if name == questions::TOOL {
+        return Step::Question { title: questions::titles(args), answer: String::new(), status: None };
+    }
+    Step::Command {
+        description: s(args, "description").to_string(),
+        command: s(args, "command").to_string(),
+        output: String::new(),
+        status: None,
+    }
 }
 
 /// Split a reasoning summary into its title and body: "**Title**\n\nbody".
@@ -164,14 +190,10 @@ impl Conversation {
                 }
                 "tool_call" => {
                     let args: Value = serde_json::from_str(s(&ev, "args")).unwrap_or(Value::Null);
-                    let step = Step::Command {
-                        description: s(&args, "description").to_string(),
-                        command: s(&args, "command").to_string(),
-                        output: String::new(),
-                        status: None,
-                    };
-                    c.work(turn_start.take().unwrap_or(ts)).steps.push(step);
+                    c.work(turn_start.take().unwrap_or(ts)).steps.push(tool_step(s(&ev, "tool"), &args));
                 }
+                "tool_result" if s(&ev, "tool") == questions::TOOL => c.finish_question(s(&ev, "result")),
+                "tool_error" if s(&ev, "tool") == questions::TOOL => c.finish_question(s(&ev, "error")),
                 "tool_result" => {
                     let output = std::fs::read(s(&ev, "output"))
                         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -215,11 +237,7 @@ impl Conversation {
         if let Some(Entry::Work(w)) = c.entries.last_mut() {
             if w.ended.is_none() {
                 w.ended = w.started.into();
-                for step in &mut w.steps {
-                    if let Step::Command { status: status @ None, .. } = step {
-                        *status = Some("stopped".into());
-                    }
-                }
+                w.stop_steps();
             }
         }
         c
@@ -241,6 +259,20 @@ impl Conversation {
         if let Some(Entry::Work(w)) = self.entries.last_mut() {
             if w.ended.is_none() {
                 w.ended = Some(ts);
+                w.stop_steps();
+            }
+        }
+    }
+
+    fn finish_question(&mut self, result: &str) {
+        if let Some(Entry::Work(w)) = self.entries.last_mut() {
+            for step in w.steps.iter_mut().rev() {
+                if let Step::Question { answer, status: st @ None, .. } = step {
+                    let (status, text) = questions::receipt(result);
+                    *answer = text;
+                    *st = Some(status.into());
+                    return;
+                }
             }
         }
     }
@@ -317,17 +349,13 @@ impl Conversation {
             "tool_start" => {
                 self.end_thought(now);
                 self.replying = false;
-                let args = &data["args"];
-                let step = Step::Command {
-                    description: s(args, "description").to_string(),
-                    command: s(args, "command").to_string(),
-                    output: String::new(),
-                    status: None,
-                };
-                self.work(now).steps.push(step);
+                self.work(now).steps.push(tool_step(s(data, "name"), &data["args"]));
             }
             "tool_end" => {
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");
+                if s(data, "name") == questions::TOOL {
+                    return self.finish_question(result);
+                }
                 let (output, status) = split_result(result);
                 self.finish_command(&output, status);
             }
@@ -366,13 +394,6 @@ impl Conversation {
     pub fn finished(&mut self, status: &str, summary: &str, now: f64) {
         self.end_thought(now);
         self.end_work(now);
-        if let Some(Entry::Work(w)) = self.entries.last_mut() {
-            for step in &mut w.steps {
-                if let Step::Command { status: st @ None, .. } = step {
-                    *st = Some("stopped".into());
-                }
-            }
-        }
         match status {
             "replied" | "done" => {
                 if !self.streamed && !summary.trim().is_empty() {
