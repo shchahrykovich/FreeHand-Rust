@@ -308,9 +308,14 @@ impl App {
     /// Collect finished background work.
     fn poll(&mut self) {
         let mut ended = false;
+        let mut given_back = false;
         let shown = self.current;
         for (i, o) in self.open.iter_mut().enumerate() {
             o.chat.poll();
+            if !o.chat.returned.is_empty() {
+                o.draft = give_back(&std::mem::take(&mut o.chat.returned), &o.draft);
+                given_back |= i == shown;
+            }
             if o.was_busy && !o.chat.busy() {
                 ended = true;
                 if i != shown {
@@ -320,6 +325,9 @@ impl App {
                 }
             }
             o.was_busy = o.chat.busy();
+        }
+        if given_back {
+            self.say("Queued messages were not sent; they are back in the input.", false);
         }
         if ended || util::now() - self.refreshed > 5.0 {
             self.refresh();
@@ -1862,6 +1870,15 @@ impl eframe::App for App {
     }
 }
 
+/// The draft with messages that were not sent before what the person is typing (app.js `putInInput`).
+fn give_back(texts: &[String], draft: &str) -> String {
+    let mut all = texts.join("\n\n");
+    if !draft.trim().is_empty() {
+        all += &format!("\n\n{draft}");
+    }
+    all
+}
+
 /// The folder a terminal started `freehand app` in, unless it is no project (/ or the home folder).
 fn usable_start(dir: &Path) -> bool {
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -2030,6 +2047,13 @@ mod tests {
         assert_eq!(sign(&["a", "b"], &["c"]), Some((true, "2 conversations working".into())));
         assert_eq!(sign(&["a"], &[]), Some((true, "1 conversation working".into())));
         assert_eq!(sign(&[], &["c"]), Some((false, "1 conversation finished since you last looked".into())));
+    }
+
+    #[test]
+    fn returned_messages_go_before_what_is_being_typed() {
+        let texts = ["one".to_string(), "two".to_string()];
+        assert_eq!(give_back(&texts, " "), "one\n\ntwo");
+        assert_eq!(give_back(&texts, "typing"), "one\n\ntwo\n\ntyping");
     }
 
     #[test]

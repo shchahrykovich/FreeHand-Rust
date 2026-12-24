@@ -91,11 +91,15 @@ pub struct Chat {
     pub title: String,
     /// Messages queued while the model works, until the runtime delivers them.
     pub queued: Vec<String>,
+    /// Queued messages of a turn that ended without taking them, for the message box.
+    pub returned: Vec<String>,
     /// When the running turn started (seconds since the epoch).
     pub started: Option<f64>,
     agent: Option<Agent>,
     shared: Option<Arc<Shared>>,
     rx: Option<Receiver<Msg>>,
+    /// Wakes the window; kept for a turn that starts by itself.
+    notify: Option<Notify>,
     /// Model and effort chosen before the session exists.
     overrides: Map<String, Value>,
     /// The next message is the session's first: it carries the context block.
@@ -121,10 +125,12 @@ impl Chat {
             status: String::new(),
             title: String::new(),
             queued: vec![],
+            returned: vec![],
             started: None,
             agent: None,
             shared: None,
             rx: None,
+            notify: None,
             overrides,
             fresh: true,
             loose: false,
@@ -166,10 +172,12 @@ impl Chat {
             status,
             title,
             queued: vec![],
+            returned: vec![],
             started: None,
             shared: Some(agent.shared.clone()),
             agent: Some(agent),
             rx: None,
+            notify: None,
             overrides: Map::new(),
             fresh,
             loose: false,
@@ -232,6 +240,7 @@ impl Chat {
         }
         self.conv.sent(text, false);
         self.started = Some(util::now());
+        self.notify = Some(notify.clone());
         let (tx, rx) = mpsc::channel();
         let events = tx.clone();
         let wake = notify.clone();
@@ -254,6 +263,32 @@ impl Chat {
     pub fn stop(&self) {
         if let (true, Some(shared)) = (self.busy(), &self.shared) {
             shared.cancel();
+        }
+    }
+
+    /// Sent after the model's last step: the first waiting message starts the next turn, which takes the others too.
+    fn send_waiting(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let text = self.queued.remove(0);
+        if let (Some(shared), Some(notify)) = (self.shared.clone(), self.notify.clone()) {
+            shared.withdraw_pending(&text);
+            if self.send(&text, notify).is_ok() {
+                return;
+            }
+        }
+        self.returned.push(text);
+        self.return_waiting();
+    }
+
+    /// Withdraw the messages the turn never took, in the order they were sent, so that they do not go out with the
+    /// next prompt.
+    fn return_waiting(&mut self) {
+        for text in std::mem::take(&mut self.queued) {
+            if self.shared.as_ref().is_some_and(|s| s.unqueue(&text)) {
+                self.returned.push(text);
+            }
         }
     }
 
@@ -286,6 +321,7 @@ impl Chat {
                     self.rx = None;
                     self.started = None;
                     let now = util::now();
+                    let replied = matches!(&result, Ok((status, _)) if status == "replied" || status == "done");
                     match result {
                         Ok((status, summary)) => self.conv.finished(&status, &summary, now),
                         Err(TurnError::Cancelled) => {
@@ -294,10 +330,14 @@ impl Chat {
                         Err(e) => self.conv.finished("error", &e.to_string(), now),
                     }
                     // messages the runtime did not deliver before the turn ended are sent as the next turn
-                    self.queued.clear();
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);
                     self.agent = Some(*agent);
+                    if replied {
+                        self.send_waiting();
+                    } else {
+                        self.return_waiting();
+                    }
                 }
             }
         }

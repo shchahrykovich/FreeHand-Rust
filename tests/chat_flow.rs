@@ -159,3 +159,72 @@ fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
     assert_eq!(chat.cwd, workspace.canonicalize().unwrap());
     assert_eq!(info["interactive"], json!(true));
 }
+
+const PING: &str = ": keep-alive\n\n";
+
+/// A reply that takes a moment and then ends as this event stream.
+fn late(events: &[Value]) -> Reply {
+    Reply::Slow { parts: vec![PING.into(), PING.into(), PING.into(), PING.into(), sse(events)], beat: PING }
+}
+
+fn failure() -> Value {
+    json!({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_prompt", "message": "no"}})
+}
+
+/// Wait until the server has this many requests.
+fn requested(fake: &Fake, n: usize) {
+    let t0 = Instant::now();
+    while fake.requests.lock().unwrap().len() < n {
+        assert!(t0.elapsed() < Duration::from_secs(10), "no request {n}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_failed_turn_gives_back_the_messages_it_never_sent() {
+    // Upstream #901: they stayed in the queue and went out with the next prompt.
+    let fake = serve(vec![late(&[failure()]), responses_text("Done.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("start", nothing()).unwrap();
+    requested(&fake, 1);
+    for text in ["same", "later", "same"] {
+        chat.send(text, nothing()).unwrap();
+    }
+    wait(&mut chat);
+    assert!(matches!(chat.conv.entries.last(), Some(Entry::Note { error: true, .. })), "{:?}", chat.conv.entries);
+    assert_eq!(std::mem::take(&mut chat.returned), ["same", "later", "same"]);
+    assert!(chat.queued.is_empty());
+
+    chat.send("new prompt", nothing()).unwrap();
+    wait(&mut chat);
+    let reqs = fake.requests.lock().unwrap().clone();
+    let sent = reqs[1].body["input"].to_string();
+    assert!(sent.contains("new prompt") && !sent.contains("later"), "{sent}");
+}
+
+#[test]
+fn a_message_sent_during_the_last_step_starts_the_next_turn() {
+    let fake = serve(vec![
+        late(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item":
+        {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": "One."}]}}),
+            json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}}),
+        ]),
+        responses_text("Two."),
+    ]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("start", nothing()).unwrap();
+    requested(&fake, 1);
+    chat.send("and this", nothing()).unwrap();
+    wait(&mut chat);
+    assert!(chat.returned.is_empty() && chat.queued.is_empty());
+    let e = &chat.conv.entries;
+    assert_eq!(
+        e[1..],
+        [
+            Entry::Reply("One.".into()),
+            Entry::User { text: "and this".into(), queued: false, shared: false },
+            Entry::Reply("Two.".into())
+        ]
+    );
+}

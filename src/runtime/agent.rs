@@ -498,13 +498,14 @@ impl Shared {
 
     /// Take back the latest matching message.
     pub fn unqueue(&self, text: &str) -> bool {
+        self.withdraw_pending(text).is_some()
+    }
+
+    /// Take back the latest matching message with its images. An empty list means text only, None means not withdrawn.
+    pub fn withdraw_pending(&self, text: &str) -> Option<Vec<Value>> {
         let mut inbox = self.inbox.lock().unwrap();
-        if let Some(i) = inbox.iter().rposition(|(t, _)| t == text) {
-            inbox.remove(i);
-            true
-        } else {
-            false
-        }
+        let i = inbox.iter().rposition(|(t, _)| t == text)?;
+        Some(inbox.remove(i).1)
     }
 
     pub fn take_pending(&self) -> Vec<(String, Vec<Value>)> {
