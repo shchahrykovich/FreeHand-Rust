@@ -2,8 +2,9 @@
 //! commands and their output, context edits) and its replies.
 //!
 //! The history comes from the session's journal, as the Markdown export reads it, so it includes what the model later
-//! removed from its own context. A running turn is added event by event from the agent's observer. Nothing here
-//! draws: the window (src/gui) shows a `Conversation`, and the tests check it without a window.
+//! removed from its own context, but not what a rewind took back. A running turn is added event by event from the
+//! agent's observer. Nothing here draws: the window (src/gui) shows a `Conversation`, and the tests check it without a
+//! window.
 
 use crate::questions;
 use crate::render::{compaction_note, edit_note, viewed_note};
@@ -158,8 +159,8 @@ impl Conversation {
     /// The session's history from log/journal.jsonl (and task.md for a session started with a task).
     pub fn load(dir: &Path) -> Conversation {
         let mut c = Conversation::default();
-        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap_or_default();
-        let has_user = journal.contains("\"kind\": \"user\"");
+        let journal = session::journal(dir);
+        let has_user = journal.iter().any(|ev| s(ev, "kind") == "user");
         if !has_user {
             if let Ok(task) = std::fs::read_to_string(dir.join("task.md")) {
                 if !task.trim().is_empty() {
@@ -168,8 +169,7 @@ impl Conversation {
             }
         }
         let mut turn_start: Option<f64> = None;
-        for raw in journal.lines() {
-            let Ok(ev) = serde_json::from_str::<Value>(raw) else { continue };
+        for ev in session::after_rewinds(journal) {
             let ts = ev.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
             match s(&ev, "kind") {
                 "user" => {
@@ -532,6 +532,25 @@ mod tests {
         assert_eq!(c.entries[2], Entry::Reply("One file.".into()));
         assert_eq!(c.entries[3], Entry::User { text: "$ make\nok".into(), queued: false, shared: true });
         assert_eq!(c.entries[5], Entry::Note { text: "HTTP 401".into(), error: true });
+    }
+
+    #[test]
+    fn history_leaves_out_what_a_rewind_took_back() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("log")).unwrap();
+        let lines = [
+            json!({"ts": 1.0, "kind": "user", "text": "first"}),
+            json!({"ts": 2.0, "kind": "assistant", "text": "one"}),
+            json!({"ts": 3.0, "kind": "user", "text": "discarded"}),
+            json!({"ts": 4.0, "kind": "assistant", "text": "discarded answer"}),
+            json!({"ts": 5.0, "kind": "rewind", "users": 1}),
+            json!({"ts": 6.0, "kind": "user", "text": "second"}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(dir.path().join("log/journal.jsonl"), text).unwrap();
+        let user = |text: &str| Entry::User { text: text.into(), queued: false, shared: false };
+        let entries = Conversation::load(dir.path()).entries;
+        assert_eq!(entries, [user("first"), Entry::Reply("one".into()), user("second")]);
     }
 
     #[test]

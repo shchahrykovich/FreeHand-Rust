@@ -1201,8 +1201,38 @@ fn python_num(v: Option<&Value>) -> String {
     }
 }
 
-/// The whole session as Markdown, from its journal: every message, command, output and context edit, including what
-/// the model later removed from its own context.
+/// The records of a session's journal. Only a line feed separates them: a Unicode line separator can be part of a
+/// message. A line that is not JSON is left out.
+pub fn journal(d: &Path) -> Vec<Value> {
+    let raw = std::fs::read(d.join("log/journal.jsonl")).unwrap_or_default();
+    raw.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
+}
+
+/// The journal without what a rewind (Esc Esc in the Python Freehand) took back: everything from the message it went
+/// back before. A message queued during a turn, or shared output, does not start a turn.
+pub fn after_rewinds(events: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    let mut starts: Vec<usize> = vec![];
+    for e in events {
+        match e.get("kind").and_then(Value::as_str) {
+            Some("rewind") => {
+                let n = e.get("users").and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
+                if n < starts.len() {
+                    out.truncate(starts[n]);
+                    starts.truncate(n);
+                }
+                continue;
+            }
+            Some("user") if !truthy(e.get("queued")) && !truthy(e.get("context_only")) => starts.push(out.len()),
+            _ => {}
+        }
+        out.push(e);
+    }
+    out
+}
+
+/// The conversation after rewinds as Markdown: every message, command, output and context edit, including what the
+/// model later removed from its own context.
 pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
     let s = info(d);
     let meta = s.as_ref().map(|s| s.meta.clone()).unwrap_or_default();
@@ -1229,9 +1259,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
     ];
     let fence = "````";
     let mut open_console = false;
-    let lines = std::fs::read_to_string(d.join("log/journal.jsonl")).unwrap_or_default();
-    for raw in lines.lines() {
-        let Ok(ev) = serde_json::from_str::<Value>(raw) else { continue };
+    for ev in after_rewinds(journal(d)) {
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
         if open_console && ["user", "assistant", "tool_call", "transcript_edit", "interrupt"].contains(&kind) {
             out.extend([fence.to_string(), String::new()]);
@@ -1761,6 +1789,69 @@ pub mod tests {
             assert_eq!(transcript_items(&copy).len(), 1);
             let moved = trash(&d).unwrap();
             assert!(moved.join(TRASHED_AT).exists() && !d.exists());
+        });
+    }
+
+    fn journal_of(d: &Path, events: &[Value]) {
+        std::fs::create_dir_all(d.join("log")).unwrap();
+        let lines: String = events.iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(d.join("log/journal.jsonl"), lines).unwrap();
+    }
+
+    #[test]
+    fn the_export_leaves_out_what_a_rewind_took_back() {
+        with_home(|home| {
+            let d = create(Some(home), true, &Map::new(), true).unwrap();
+            for separator in [" ", "\u{2028}", "\u{2029}", "\u{85}"] {
+                let events = [
+                    json!({"kind": "user", "text": "First"}),
+                    json!({"kind": "user", "text": "Kept follow-up", "queued": true}),
+                    json!({"kind": "user", "text": "Kept context", "context_only": true}),
+                    json!({"kind": "user", "text": format!("Discard{separator}this")}),
+                    json!({"kind": "assistant", "text": "Discarded answer"}),
+                    json!({"kind": "user", "text": "Discarded follow-up", "queued": true}),
+                    json!({"kind": "tool_call", "tool": "bash", "args": "{\"command\": \"echo Discarded\"}"}),
+                    json!({"kind": "rewind", "users": 1}),
+                    json!({"kind": "user", "text": "Discarded replacement"}),
+                    json!({"kind": "rewind", "users": 1}),
+                    json!({"kind": "user", "text": "Final version"}),
+                ];
+                journal_of(&d, &events);
+                let text = export_markdown(&d, 60);
+                assert!(!text.contains("Discard") && !text.contains("````console"), "{text}");
+                for kept in ["First", "Kept follow-up", "Kept context", "Final version"] {
+                    assert!(text.contains(kept), "{kept}: {text}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_rewind_to_the_start_leaves_out_every_earlier_turn() {
+        with_home(|home| {
+            let d = create(Some(home), true, &Map::new(), true).unwrap();
+            let events = [
+                json!({"kind": "user", "text": "Discarded"}),
+                json!({"kind": "assistant", "text": "Discarded answer"}),
+                json!({"kind": "rewind", "users": 0}),
+                json!({"kind": "user", "text": "New conversation"}),
+            ];
+            journal_of(&d, &events);
+            let text = export_markdown(&d, 60);
+            assert!(!text.contains("Discarded") && text.contains("New conversation"), "{text}");
+        });
+    }
+
+    #[test]
+    fn a_broken_journal_line_costs_the_export_only_that_line() {
+        with_home(|home| {
+            let d = create(Some(home), true, &Map::new(), true).unwrap();
+            std::fs::create_dir_all(d.join("log")).unwrap();
+            let journal = b"{\"kind\": \"user\", \"text\": \"before\"}\n{\"kind\": \"\xff\"}\n\
+                {\"kind\": \"user\", \"text\": \"after\"}\n";
+            std::fs::write(d.join("log/journal.jsonl"), journal).unwrap();
+            let text = export_markdown(&d, 60);
+            assert!(text.contains("before") && text.contains("after"), "{text}");
         });
     }
 
