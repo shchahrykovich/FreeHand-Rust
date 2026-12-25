@@ -52,6 +52,7 @@ const PATHS: &[(&str, &str)] = &[
     ("activity", "M3 12h4l3-7 4 14 3-7h4"),
     ("wrap", "M4 6h16M4 12h12.5a3 3 0 0 1 0 6H13M15 16l-2 2 2 2M4 18h5"),
     ("checkCircle", "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 12.5l2.5 2.5 4.5-5"),
+    ("alert", "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7.5v5.5M12 16.5h.01"),
 ];
 
 /// The icon as an SVG image in white, to be tinted; the dots of "more" are drawn heavier, as on the page.
@@ -128,9 +129,20 @@ mod tests {
 
     #[test]
     fn every_icon_the_window_names_has_a_path() {
-        for name in
-            ["plus", "search", "folder", "folderOpen", "gear", "side", "moreVertical", "send", "stop", "copy", "back"]
-        {
+        for name in [
+            "plus",
+            "search",
+            "folder",
+            "folderOpen",
+            "gear",
+            "side",
+            "moreVertical",
+            "send",
+            "stop",
+            "copy",
+            "back",
+            "alert",
+        ] {
             assert!(svg(name).contains("<path d=\"M"), "{name}");
         }
     }

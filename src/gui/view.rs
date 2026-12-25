@@ -486,6 +486,50 @@ fn pre(ui: &mut Ui, text: &str, id: Id, p: &Palette) {
     ui.add_space(8.0);
 }
 
+/// The warning mark before a line of text (`.mark`), in the middle of the line.
+fn alert_mark(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(15.0, 20.0), Sense::hover());
+    icons::paint(ui, rect, "alert", 15.0, color);
+}
+
+/// The box of a warning (`#notice`, `.retry-status`): tinted, not outlined, so that it does not look like an input.
+fn tinted(p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.bg.lerp_to_gamma(p.amber, 0.13))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(11, 7))
+}
+
+/// Something is wrong (`#notice`): a tinted box in the middle, as wide as its words, with a link that mends it. True
+/// when the link was clicked.
+fn notice(ui: &mut Ui, text: &str, link: &str, p: &Palette) -> bool {
+    const GAP: f32 = 8.0;
+    let link = RichText::new(link).font(theme::font(13.0)).color(p.ink).underline();
+    let link_width = ui.fonts_mut(|f| f.layout_no_wrap(link.text().into(), theme::font(13.0), p.ink).size().x);
+    let around = 2.0 * 11.0 + 15.0 + 2.0 * GAP + link_width;
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = (ui.available_width() - around).max(80.0);
+    let line_height = Some(20.0);
+    job.append(text, 0.0, TextFormat { font_id: theme::font(13.0), color: p.ink, line_height, ..Default::default() });
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(((ui.available_width() - around - galley.size().x) / 2.0).max(0.0));
+        let row = |ui: &mut Ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().item_spacing.x = GAP;
+            ui.horizontal_top(|ui| {
+                alert_mark(ui, p.amber);
+                ui.add(egui::Label::new(galley));
+                ui.add(egui::Label::new(link).sense(Sense::click())).clicked()
+            })
+            .inner
+        };
+        tinted(p).show(ui, row).inner
+    })
+    .inner
+}
+
 pub fn composer_id() -> Id {
     Id::unique("composer")
 }
@@ -496,25 +540,9 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
     let busy = chat.busy();
     questions::cards(ui, chat, actions);
     if let Some(problem) = chat.credentials_problem() {
-        Frame::new()
-            .fill(p.raised)
-            .stroke(Stroke::new(1.0, p.amber.gamma_multiply(0.6)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let first = problem.lines().next().unwrap_or("").to_string();
-                    ui.label(RichText::new(first).font(theme::font(13.0)).color(p.amber));
-                    let link = ui.add(
-                        egui::Label::new(RichText::new("Sign in…").font(theme::font(13.0)).color(p.ink).underline())
-                            .sense(Sense::click()),
-                    );
-                    if link.clicked() {
-                        actions.push(Action::OpenSettings);
-                    }
-                });
-            });
+        if notice(ui, problem.lines().next().unwrap_or(""), "Sign in…", &p) {
+            actions.push(Action::OpenSettings);
+        }
         ui.add_space(8.0);
     }
     let focused = ui.ctx().memory(|m| m.has_focus(composer_id()));
@@ -861,6 +889,31 @@ mod tests {
             _ => None,
         });
         found.unwrap_or_else(|| panic!("nothing is filled with {fill:?}: {shapes:?}"))
+    }
+
+    fn text_color(shapes: &[egui::Shape], start: &str) -> Color32 {
+        let found = shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text().starts_with(start) => Some(t.galley.job.sections[0].format.color),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("no text {start:?}: {shapes:?}"))
+    }
+
+    #[test]
+    fn a_notice_is_tinted_and_in_the_middle_as_wide_as_its_words() {
+        let p = theme::palette(true);
+        let fill = p.bg.lerp_to_gamma(p.amber, 0.13);
+        let area = |text: &str| {
+            let shapes = painted(760.0, |ui| {
+                notice(ui, text, "Sign in…", &p);
+            });
+            assert_eq!(text_color(&shapes, "No"), p.ink);
+            filled(&shapes, fill)
+        };
+        let short = area("Not signed in.");
+        assert!(short.width() < 260.0 && (short.center().x - 380.0).abs() < 1.5, "{short:?}");
+        let long = area(&"No key for this service. ".repeat(12));
+        assert!(long.width() <= 760.5 && long.height() > short.height() + 15.0, "{long:?}");
     }
 
     #[test]
