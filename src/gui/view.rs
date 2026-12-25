@@ -137,8 +137,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                     }
                     Entry::Note { text, error } => {
                         ui.add_space(8.0);
-                        let color = if *error { p.red } else { p.faint };
-                        ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap());
+                        note(ui, text, *error, &p);
                         ui.add_space(8.0);
                     }
                 });
@@ -156,6 +155,46 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                 ui.add(egui::Label::new(RichText::new(&chat.status).font(theme::font(12.0)).color(p.faint)).wrap());
             }
             ui.add_space(32.0);
+        });
+    });
+}
+
+/// How a turn ended (`.receipt`). Of a failure only the mark is red: a paragraph of red is hard to read.
+fn note(ui: &mut Ui, text: &str, error: bool, p: &Palette) {
+    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap();
+    if !error {
+        ui.add(label(p.faint));
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().interact_size.y = 20.0;
+        alert_mark(ui, p.red);
+        ui.vertical(|ui| {
+            ui.add_space(2.0); // the text's line is 16 points high, the mark's 20
+            ui.add(label(p.soft));
+        });
+    });
+}
+
+/// A line about the work itself: a context edit, or a retry or a failed compaction (*warn*), tinted as the notice over
+/// the composer is.
+fn event(ui: &mut Ui, text: &str, warn: bool, p: &Palette) {
+    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.add_space(18.0);
+        if !warn {
+            ui.add(label(p.faint));
+            return;
+        }
+        tinted(p).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                alert_mark(ui, p.amber);
+                ui.vertical(|ui| {
+                    ui.add_space(2.0);
+                    ui.add(label(p.ink));
+                });
+            });
         });
     });
 }
@@ -358,11 +397,7 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
             }
             Step::Event { text, warn } => {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(18.0);
-                    let color = if *warn { p.amber } else { p.faint };
-                    ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap());
-                });
+                event(ui, text, *warn, p);
                 ui.add_space(4.0);
             }
         });
@@ -914,6 +949,22 @@ mod tests {
         assert!(short.width() < 260.0 && (short.center().x - 380.0).abs() < 1.5, "{short:?}");
         let long = area(&"No key for this service. ".repeat(12));
         assert!(long.width() <= 760.5 && long.height() > short.height() + 15.0, "{long:?}");
+    }
+
+    #[test]
+    fn a_failed_turn_and_a_retry_have_a_mark_and_calm_text() {
+        let p = theme::palette(true);
+        let failed = painted(760.0, |ui| note(ui, "HTTP 401", true, &p));
+        assert_eq!(text_color(&failed, "HTTP 401"), p.soft);
+        let stopped = painted(760.0, |ui| note(ui, "Interrupted", false, &p));
+        assert_eq!(text_color(&stopped, "Interrupted"), p.faint);
+        let retry = painted(760.0, |ui| event(ui, "HTTP 500; retrying in 2s", true, &p));
+        assert_eq!(text_color(&retry, "HTTP 500"), p.ink);
+        let area = filled(&retry, p.bg.lerp_to_gamma(p.amber, 0.13));
+        assert!(area.left() >= 18.0 && area.right() <= 760.5, "{area:?}");
+        let long = painted(400.0, |ui| event(ui, &"HTTP 500 again and again ".repeat(12), true, &p));
+        let area = filled(&long, p.bg.lerp_to_gamma(p.amber, 0.13));
+        assert!(area.right() <= 400.5 && area.height() > 60.0, "a long reason wraps: {area:?}");
     }
 
     #[test]
