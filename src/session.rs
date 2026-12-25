@@ -14,6 +14,7 @@ use crate::runtime::providers::{self, ANTHROPIC, CHAT, RESPONSES};
 use crate::util::{self, truthy, FileLock};
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -1518,17 +1519,31 @@ pub fn user_file() -> Option<PathBuf> {
     f.is_file().then_some(f)
 }
 
-/// The `key: value` lines between the two `---` lines that open a SKILL.md.
-pub fn front_matter(text: &str) -> Map<String, Value> {
-    let lines: Vec<&str> = text.lines().collect();
+/// Bytes of a SKILL.md searched for its header.
+const HEADER_LIMIT: u64 = 64 * 1024;
+
+/// The `key: value` lines between the two `---` lines that open a SKILL.md, and whether the header was read to its end
+/// (or there is none). A value may be quoted, or run over indented lines after `>` or `|`. Nothing else of YAML is
+/// read.
+fn parse_header(source: impl Read) -> std::io::Result<(Map<String, Value>, bool)> {
+    let mut source = std::io::BufReader::new(source.take(HEADER_LIMIT));
+    let mut left = HEADER_LIMIT as usize;
+    let mut next = || -> std::io::Result<Option<String>> {
+        let mut line = vec![];
+        let n = source.read_until(b'\n', &mut line)?;
+        left -= n;
+        // A line cut at the limit is left out: a field cut short could give the skill a different name.
+        let whole = n > 0 && (left > 0 || line.ends_with(b"\n"));
+        Ok(whole.then(|| String::from_utf8_lossy(&line).into_owned()))
+    };
     let mut out = Map::new();
-    if lines.first().map(|l| l.trim() != "---").unwrap_or(true) {
-        return out;
+    if next()?.unwrap_or_default().trim_start_matches('\u{feff}').trim() != "---" {
+        return Ok((out, true));
     }
     let mut key: Option<String> = None;
-    for line in &lines[1..] {
-        if line.trim() == "---" {
-            break;
+    while let Some(line) = next()? {
+        if line.trim_end() == "---" {
+            return Ok((out, true));
         }
         if let Some(k) = &key {
             if line.starts_with(' ') || line.starts_with('\t') {
@@ -1542,26 +1557,39 @@ pub fn front_matter(text: &str) -> Map<String, Value> {
             continue;
         }
         let (k, v) = (name.trim().to_string(), value.trim());
-        let v =
-            if [">", "|", ">-", "|-"].contains(&v) { String::new() } else { v.trim_matches(['"', '\'']).to_string() };
+        let quoted = |q: char| v.strip_prefix(q).and_then(|r| r.strip_suffix(q));
+        let v = if [">", "|", ">-", "|-"].contains(&v) { "" } else { quoted('"').or(quoted('\'')).unwrap_or(v) };
         out.insert(k.clone(), json!(v));
         key = Some(k);
     }
-    out
+    Ok((out, false))
 }
 
-/// Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's.
+/// Where skills are looked for; a skill in a later folder replaces one of the same name. First the shared personal ones
+/// (only in the default profile, ~/.freehand), then Freehand's own, then (in a folder the person trusts) the
+/// repository's and cwd's.
 pub fn skill_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
-    let mut dirs = vec![auth::home().join("skills")];
+    let home = util::home_dir();
+    let managed = auth::home();
+    let managed = std::path::absolute(&managed).unwrap_or(managed);
+    let mut dirs = vec![];
+    if managed == home.join(".freehand") {
+        dirs.push(home.join(".agents/skills"));
+    }
+    dirs.push(managed.join("skills"));
     if project {
         let cwd = resolve(cwd);
-        let mut bases = vec![git_root(&cwd).unwrap_or_else(|| cwd.clone())];
-        if !bases.contains(&cwd) {
-            bases.push(cwd);
-        }
-        for base in bases {
-            dirs.push(base.join(".agents/skills"));
-            dirs.push(base.join(".freehand/skills"));
+        let home = resolve(&home);
+        for base in [git_root(&cwd).unwrap_or_else(|| cwd.clone()), cwd] {
+            // A trusted home is not a project that overrides the person's skills, in any profile.
+            if base == home {
+                continue;
+            }
+            for dir in [base.join(".agents/skills"), base.join(".freehand/skills")] {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
         }
     }
     dirs
@@ -1585,17 +1613,16 @@ pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
             .unwrap_or_default();
         files.sort();
         for f in files {
-            let Ok(bytes) = std::fs::read(&f) else { continue };
-            let text: String = String::from_utf8_lossy(&bytes).chars().take(8000).collect();
-            let meta = front_matter(&text);
+            let Ok((meta, complete)) = std::fs::File::open(&f).and_then(parse_header) else { continue };
             let get = |k: &str| meta.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let name = Some(get("name"))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| f.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned());
             let description: String =
                 get("description").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect();
-            let invocation =
-                !["true", "yes", "1"].contains(&get("disable-model-invocation").trim().to_lowercase().as_str());
+            // An open header may turn the model's use off further down: such a skill is for the person only.
+            let invocation = complete
+                && !["true", "yes", "1"].contains(&get("disable-model-invocation").trim().to_lowercase().as_str());
             let skill = Skill { name: name.clone(), description, path: f.clone(), model_invocation: invocation };
             match found.iter_mut().find(|s| s.name == name) {
                 Some(s) => *s = skill,
@@ -1659,6 +1686,125 @@ pub mod tests {
         r
     }
 
+    /// The default profile in a home folder of its own, which *f* gets: $HOME, and $FREEHAND_HOME in it.
+    fn with_profile<T>(f: impl FnOnce(&Path) -> T) -> T {
+        with_home(|tmp| {
+            let home = tmp.canonicalize().unwrap();
+            let before = std::env::var_os("HOME");
+            std::env::set_var("HOME", &home);
+            std::env::set_var("FREEHAND_HOME", home.join(".freehand"));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&home)));
+            match before {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+        })
+    }
+
+    fn add_skill(root: &Path, folder: &str, text: impl AsRef<[u8]>) -> PathBuf {
+        let file = root.join(folder).join("SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    fn skill_paths(cwd: &Path, project: bool) -> Vec<PathBuf> {
+        skills(cwd, project).into_iter().map(|s| s.path).collect()
+    }
+
+    #[test]
+    fn the_default_profile_reads_shared_skills_and_a_later_folder_wins() {
+        with_profile(|home| {
+            let work = home.join("work");
+            std::fs::create_dir(&work).unwrap();
+            let shared = add_skill(&home.join(".agents/skills"), "report", "---\ndescription: Shared\n---\n");
+            assert_eq!(skill_paths(&work, false), [shared]);
+            let own = add_skill(&home.join(".freehand/skills"), "report", "---\ndescription: Own\n---\n");
+            let theirs = add_skill(&work.join(".agents/skills"), "report", "---\ndescription: Project\n---\n");
+            assert_eq!(skill_paths(&work, false), [own]);
+            assert_eq!(skill_paths(&work, true), [theirs]);
+        });
+    }
+
+    #[test]
+    fn a_trusted_home_folder_is_not_a_project_that_overrides_the_persons_skills() {
+        with_profile(|home| {
+            add_skill(&home.join(".agents/skills"), "notes", "---\nname: release-notes\n---\n");
+            let own = add_skill(&home.join(".freehand/skills"), "notes", "---\nname: release-notes\n---\n");
+            assert_eq!(skill_paths(home, true), [own]);
+        });
+    }
+
+    #[test]
+    fn a_custom_profile_has_only_its_own_personal_skills() {
+        with_profile(|home| {
+            let custom = home.join("custom");
+            std::env::set_var("FREEHAND_HOME", &custom);
+            let text = "---\ndescription: Personal skill\n---\n";
+            add_skill(&home.join(".agents/skills"), "shared-only", text);
+            add_skill(&home.join(".freehand/skills"), "default-only", text);
+            let own = add_skill(&custom.join("skills"), "profile-only", text);
+            for project in [false, true] {
+                assert_eq!(skill_paths(home, project), std::slice::from_ref(&own));
+                let block = context_block(home, 40000, project);
+                assert!(block.contains("profile-only"), "{block}");
+                assert!(!block.contains("shared-only") && !block.contains("default-only"), "{block}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_linked_skill_keeps_its_own_name_and_broken_links_are_left_out() {
+        use std::os::unix::fs::symlink;
+        with_profile(|home| {
+            let shared = home.join(".agents/skills");
+            std::fs::create_dir_all(&shared).unwrap();
+            add_skill(home, "library", "---\ndescription: Shared notes\n---\n");
+            symlink(home.join("library"), shared.join("notes")).unwrap();
+            symlink(home.join("absent"), shared.join("missing")).unwrap();
+            symlink(shared.join("loop"), shared.join("loop")).unwrap();
+            let found = skills(home, false);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].name.as_str(), &found[0].path), ("notes", &shared.join("notes/SKILL.md")));
+        });
+    }
+
+    #[test]
+    fn a_skill_header_is_read_up_to_64_kib_and_an_open_one_keeps_the_skill_manual() {
+        with_home(|home| {
+            let root = home.join("skills");
+            let read = |text: &[u8]| {
+                add_skill(&root, "notes", text);
+                let found = skills(home, false);
+                (found[0].name.clone(), found[0].description.clone(), found[0].model_invocation)
+            };
+            let row = |name: &str, description: &str, model| (name.to_string(), description.to_string(), model);
+            let comment = format!("---\n#{}\nname: digest\ndescription: \"Compare\"\n---\n", " ".repeat(8000));
+            assert_eq!(read(comment.as_bytes()), row("digest", "Compare", true), "a long comment is no limit");
+            let bom = ["\u{feff}---\r\nname: digest\r\n---\r\n".as_bytes(), &[b'x'; 100_000]].concat();
+            assert_eq!(read(&bom), row("digest", "", true), "a byte order mark, and a long body");
+            for filler in [format!("name: {}", "x".repeat(100_000)), "# café\n".repeat(12_000)] {
+                let text =
+                    format!("---\ndescription: Notes\n{filler}\nname: late\ndisable-model-invocation: true\n---\n");
+                assert_eq!(read(text.as_bytes()), row("notes", "Notes", false));
+            }
+            assert!(!context_block(home, 40000, false).contains("Notes"));
+            assert_eq!(read(b"# No header\n"), row("notes", "", true));
+        });
+    }
+
+    #[test]
+    fn a_skill_header_ends_at_a_line_of_its_own_and_only_a_pair_of_quotes_goes() {
+        let read = |text: &str| parse_header(text.as_bytes()).unwrap();
+        let (m, complete) = read("---\ndescription: >-\n  Verify it.\n  ---\n  Check it.\n---\nname: body\n");
+        assert_eq!(m["description"], "Verify it. --- Check it.");
+        assert!(complete && !m.contains_key("name"));
+        let (m, _) = read("---\na: Label it as \"ready\"\nb: 'x'\nc: \"\nd: \"x'\n---\n");
+        assert_eq!((&m["a"], &m["b"]), (&json!("Label it as \"ready\""), &json!("x")));
+        assert_eq!((&m["c"], &m["d"]), (&json!("\""), &json!("\"x'")));
+    }
+
     #[test]
     fn the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open() {
         use std::os::unix::fs::PermissionsExt;
@@ -1690,11 +1836,12 @@ pub mod tests {
     }
 
     #[test]
-    fn front_matter_reads_folded_values() {
-        let m = front_matter("---\nname: pdf\ndescription: >\n  Read and\n  write PDFs\n# c: x\n---\nbody");
+    fn a_skill_header_reads_folded_values() {
+        let header = "---\nname: pdf\ndescription: >\n  Read and\n  write PDFs\n# c: x\n---\nbody";
+        let (m, _) = parse_header(header.as_bytes()).unwrap();
         assert_eq!(m["name"], "pdf");
         assert_eq!(m["description"], "Read and write PDFs");
-        assert!(front_matter("no front matter").is_empty());
+        assert_eq!(parse_header("no front matter".as_bytes()).unwrap(), (Map::new(), true));
     }
 
     #[test]
