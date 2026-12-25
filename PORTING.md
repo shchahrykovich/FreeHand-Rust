@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `c6dd14f34a98730aab1e5db63eceb4cc1183b93d` (2026-12-23, version 0.1.6) |
+| Ported from commit | `d1b0e38f9e0e845c2477b9b0dd7a5a069dd87184` (2026-12-24, version 0.1.6) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline c6dd14f..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff c6dd14f Upstream -- src/freehand/runtime`
+2. `git log --oneline d1b0e38..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff d1b0e38 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -99,6 +99,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Headless mode `-p`, with `--json` events (schema 1) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md` or the first of the `instruction_fallbacks` files, `CLAUDE.md` by default, skills), project trust | ported |
+| Skills from `~/.agents/skills` (default profile only), `$FREEHAND_HOME/skills`, and the folders of a trusted project | ported |
+| Rewinds in a session's journal | respected by the Markdown export and by `freehand app`; making a rewind is not ported |
 | Questions from the model (`request_user_input`), with and without waiting for the answer | ported in `freehand app` |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -114,7 +116,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Opening a long conversation with its recent turns only, and "Load earlier messages" for the rest | `control.py` (`HistoryIndex`), `export.py`, `server.py`, `web/app.js`, `web/timeline.js` | `freehand app` reads the journal itself and shows every turn at once: a conversation of 300 turns and 3000 commands opened in about 0.1 s (release build, 2026-12-18) |
-| In the model menu of `freehand app`: the connection menu to browse another saved connection, the search across connections, favorites, and the source beside each model | `web/app.js`, `server.py` | the menu lists the active connection's models by name; as in Python, a click on a model keeps the menu open for the effort |
+| In the model menu of `freehand app`: the connection menu to browse another saved connection, the search across connections, favorites, the source beside each model, and a choice made while the model works (shown as "High → Low (next turn)") | `web/app.js`, `server.py` | the menu opens only between turns; it lists the active connection's models by name; as in Python, a click on a model keeps the menu open for the effort |
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
@@ -149,3 +151,4 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
    connects to it again, because ureq takes no connected socket. Python uses the winning connection itself.
 7. The sidebar's full lists in `freehand app` are read from memory, not in pages, and the arrow keys do not move through
    them. Conversations outside a project stand under "No project", after the projects.
+8. The passing notices of `freehand app` appear at the top of the window. In Python they stand above the composer.
