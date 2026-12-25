@@ -176,35 +176,50 @@ fn working(ui: &mut Ui, text: &str, p: &Palette) {
     ui.ctx().request_repaint();
 }
 
-/// A person's message (`.you`): the width of the column, on the sidebar's colour.
+/// A person's message (`.you`): a bubble on the right, as wide as its words up to 80% of the column (92% in a narrow
+/// window), so that it is never mistaken for the composer. A queued message has a dashed outline.
 fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
-    Frame::new()
-        .fill(p.side)
-        .stroke(Stroke::new(1.0, if tag.is_some() && !mono { p.faint } else { p.hair }))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(tag) = tag {
-                ui.label(RichText::new(tag).font(theme::font(12.0)).color(p.faint));
-            }
-            let mut job = LayoutJob::default();
-            job.wrap.max_width = ui.available_width();
-            let font = if mono { theme::mono(12.5) } else { theme::font(14.5) };
-            let shown = if mono { clip_lines(text, 20) } else { text.to_string() };
-            let size = font.size;
-            job.append(
-                &shown,
-                0.0,
-                TextFormat {
-                    font_id: font,
-                    color: p.ink,
-                    line_height: Some((size * 1.55).round()),
-                    ..Default::default()
-                },
-            );
-            ui.add(egui::Label::new(job).selectable(true));
+    const PAD: egui::Vec2 = egui::vec2(15.0, 9.0); // the CSS padding and its 1px border
+    let right = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui)| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space((ui.available_width() - width).max(0.0));
+            add(ui);
+        })
+    };
+    if let Some(tag) = tag {
+        let g = ui.fonts_mut(|f| f.layout_no_wrap(tag.to_string(), theme::font(12.0), p.faint));
+        right(ui, g.size().x, &mut |ui| {
+            ui.label(g.clone());
         });
+        ui.add_space(4.0);
+    }
+    let share = if ui.ctx().content_rect().width() <= 600.0 { 0.92 } else { 0.8 };
+    let font = if mono { theme::mono(12.5) } else { theme::font(14.5) };
+    let line_height = Some((font.size * 1.55).round());
+    let shown = if mono { clip_lines(text, 20) } else { text.to_string() };
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = ui.available_width() * share - 2.0 * PAD.x;
+    job.append(&shown, 0.0, TextFormat { font_id: font, color: p.ink, line_height, ..Default::default() });
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    right(ui, galley.size().x + 2.0 * PAD.x, &mut |ui| {
+        let bubble = Frame::new()
+            .fill(p.bg.lerp_to_gamma(p.ink, 0.07))
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(Margin::symmetric(PAD.x as i8, PAD.y as i8))
+            .show(ui, |ui| ui.add(egui::Label::new(galley.clone()).selectable(true)));
+        if tag.is_some() && !mono {
+            dashed_outline(ui, bubble.response.rect.shrink(0.5), 17.5, p.ink.gamma_multiply(0.24));
+        }
+    });
+}
+
+/// A dashed line around a rounded box (`border: 1px dashed`), which egui's own strokes cannot draw.
+fn dashed_outline(ui: &Ui, rect: Rect, radius: f32, color: Color32) {
+    let mut path = vec![];
+    egui::epaint::tessellator::path::rounded_rectangle(&mut path, egui::epaint::RoundedRect::new(rect, radius));
+    path.extend(path.first().copied());
+    ui.painter().extend(egui::Shape::dashed_line(&path, Stroke::new(1.0, color), 3.0, 3.0));
 }
 
 fn clip_lines(text: &str, n: usize) -> String {
@@ -827,6 +842,54 @@ mod tests {
         assert_eq!(offered_efforts("high"), ["low", "medium", "high", "xhigh", "max"]);
         // an effort set elsewhere stays in the bar, in its place among the levels
         assert_eq!(offered_efforts("none"), ["none", "low", "medium", "high", "xhigh", "max"]);
+    }
+
+    /// What *add* paints in a column of *width* points on a screen of the same width.
+    fn painted(width: f32, mut add: impl FnMut(&mut Ui)) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| add(ui));
+        out.textures_delta.clear(); // no renderer takes the font texture here
+        out.shapes.into_iter().map(|s| s.shape).collect()
+    }
+
+    /// The area painted in *fill*.
+    fn filled(shapes: &[egui::Shape], fill: Color32) -> Rect {
+        let found = shapes.iter().find_map(|s| match s {
+            egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+            _ => None,
+        });
+        found.unwrap_or_else(|| panic!("nothing is filled with {fill:?}: {shapes:?}"))
+    }
+
+    #[test]
+    fn a_sent_message_is_a_bubble_on_the_right_as_wide_as_its_words() {
+        let p = theme::palette(true);
+        let fill = p.bg.lerp_to_gamma(p.ink, 0.07);
+        let bubble = |width: f32, text: &str| {
+            let shapes = painted(width, |ui| user(ui, text, None, false, &p));
+            filled(&shapes, fill)
+        };
+        let short = bubble(760.0, "Hello");
+        assert!(short.width() < 90.0 && (short.right() - 760.0).abs() < 1.5, "{short:?}");
+        let words = "many words ".repeat(60);
+        let long = bubble(760.0, &words);
+        assert!(long.width() <= 608.5 && long.width() > 560.0 && (long.right() - 760.0).abs() < 1.5, "{long:?}");
+        assert!(long.height() > short.height(), "long text wraps");
+        let narrow = bubble(500.0, &words);
+        assert!(narrow.width() > 0.8 * 500.0 && narrow.width() <= 0.92 * 500.0 + 0.5, "{narrow:?}");
+    }
+
+    #[test]
+    fn a_queued_message_has_a_dashed_outline() {
+        let p = theme::palette(true);
+        let dashes = |tag: Option<&str>| {
+            let shapes = painted(760.0, |ui| user(ui, "Hello", tag, false, &p));
+            shapes.iter().filter(|s| matches!(s, egui::Shape::LineSegment { .. })).count()
+        };
+        assert_eq!(dashes(None), 0);
+        assert!(dashes(Some("Sent while the model worked")) > 10);
     }
 
     /// The models panel in a closable scope for one frame with *events*: what it asked for, whether it closed, and
