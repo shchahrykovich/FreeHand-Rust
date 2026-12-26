@@ -893,6 +893,119 @@ fn a_rejected_summary_does_not_make_an_unverified_edit_the_last_good_transcript(
     assert_eq!(serde_json::from_str::<Value>(&good).unwrap()["items"], json!(accepted));
 }
 
+/// The requests a fake server got: "summary", "rejected" (it held *marker*) or "reply".
+fn request_kinds(fake: &Fake, marker: &str) -> Vec<&'static str> {
+    let kind = |r: &Req| match &r.body {
+        b if b["tools"].as_array().is_none_or(Vec::is_empty) => "summary",
+        b if b.to_string().contains(marker) => "rejected",
+        _ => "reply",
+    };
+    fake.requests.lock().unwrap().iter().map(kind).collect()
+}
+
+#[test]
+fn a_rejected_image_or_reasoning_after_a_summary_is_repaired_without_another_summary() {
+    // Upstream #1041: the rejection restored the long history, so every message paid for the same summary again.
+    let refused = |text: &str| Reply::Status(400, json!({"error": {"message": text}}).to_string());
+    for (provider, marker) in [("openai-responses", "input_image"), ("openai-chat", "reasoning_content")] {
+        let chat = provider == "openai-chat";
+        let say = if chat { chat_text } else { responses_text };
+        let error = if chat { "Invalid reasoning signature" } else { "Invalid image: could not process image" };
+        let fake = serve(vec![say("checkpoint"), refused(error), say("ok"), say("ok"), say("ok")]);
+        let config = json!({"model": "gpt-6.1-sol", "provider": provider, "max_turns": 4,
+            "compaction": {"enabled": true, "threshold_tokens": 5000, "keep_recent_tokens": 500}});
+        let (_tmp, root) = session(&fake, config, "unused");
+        let mut a = agent(&root);
+        a.start().unwrap();
+        a.items = if chat {
+            vec![
+                json!({"role": "user", "content": "old request ".repeat(2000)}),
+                json!({"role": "assistant", "content": "old answer"}),
+                json!({"role": "user", "content": "recent request ".repeat(200)}),
+                json!({"role": "assistant", "content": "recent progress", "reasoning_content": "stale"}),
+            ]
+        } else {
+            let user = |text: String| {
+                json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}]})
+            };
+            let mut recent = user("recent request ".repeat(200));
+            recent["content"].as_array_mut().unwrap().push(json!({"type": "input_image", "image_url": IMAGE}));
+            let answer = json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "old answer"}]});
+            vec![user("old request ".repeat(2000)), answer, recent]
+        };
+        let original = a.items.clone();
+        a.save_transcript(true).unwrap();
+        for i in 0..3 {
+            if i > 0 {
+                a.shared.queue_message(&format!("follow up {i}"), vec![]);
+            }
+            assert_eq!(a.run_turn(true).unwrap(), ("replied".into(), "ok".into()), "{provider} {i}");
+        }
+        let summaries: Vec<bool> = request_kinds(&fake, marker).iter().map(|k| *k == "summary").collect();
+        assert_eq!(summaries, [true, false, false, false, false], "{provider}: the second request was refused");
+        let saved = json!(transcript(&root)).to_string();
+        assert!(!saved.contains(marker) && saved.contains("recent request") && saved.contains("follow up 2"));
+        assert_eq!(compaction_archives(&root), [json!(original)], "the archive keeps everything");
+    }
+}
+
+#[test]
+fn a_summary_drops_the_encrypted_reasoning_of_the_old_history_but_no_tool_call() {
+    let fake = serve(vec![responses_text("checkpoint"), responses_call("call_2", "true"), responses_text("ok")]);
+    let opts = json!({"enabled": true, "threshold_tokens": 5000, "keep_recent_tokens": 1200});
+    let (_tmp, root, mut a) = long_conversation(&fake, opts);
+    let old = json!({"type": "reasoning", "summary": [], "encrypted_content": "old prefix"});
+    let call = json!({"type": "function_call", "call_id": "call_1", "name": "bash",
+        "arguments": r#"{"command": "echo progress"}"#});
+    let result = json!({"type": "function_call_output", "call_id": "call_1", "output": "result".repeat(200)});
+    let user =
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go on ".repeat(700)}]});
+    a.items.extend([user, old.clone(), call.clone(), result.clone()]);
+    a.save_transcript(true).unwrap();
+    assert_eq!(a.run_turn(true).unwrap(), ("replied".into(), "ok".into()));
+    let requests = fake.requests.lock().unwrap().clone();
+    assert!(requests[1..].iter().all(|r| !r.body["input"].to_string().contains("old prefix")));
+    let saved = transcript(&root);
+    assert!(saved.contains(&call) && saved.contains(&result), "{saved:?}");
+    assert!(compaction_archives(&root)[0].as_array().unwrap().contains(&old));
+}
+
+#[test]
+fn a_summary_the_service_rejected_is_not_paid_for_again_until_the_model_changes() {
+    let refused = |text: &str| Reply::Status(400, json!({"error": {"message": text}}).to_string());
+    for switch_model in [false, true] {
+        let mut script =
+            vec![responses_text("checkpoint"), refused("Invalid image"), refused("messages.1.content: invalid type")];
+        if switch_model {
+            script.push(responses_text("checkpoint"));
+        }
+        script.push(responses_text("ok"));
+        let fake = serve(script);
+        let opts = json!({"enabled": true, "threshold_tokens": 5000, "keep_recent_tokens": 2500});
+        let (_tmp, root, mut a) = long_conversation(&fake, opts);
+        a.items.push(json!({"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "look"}, {"type": "input_image", "image_url": IMAGE}]}));
+        a.save_transcript(true).unwrap();
+        let original = a.items.clone();
+        assert_eq!(a.run_turn(true).unwrap().0, "error");
+        assert_eq!(request_kinds(&fake, "input_image"), ["summary", "rejected", "reply"]);
+        assert_eq!(transcript(&root), original, "the images are back");
+        drop(a);
+        let mut resumed = agent(&root);
+        assert!(resumed.start().unwrap());
+        resumed.shared.queue_message("try again", vec![]);
+        if switch_model {
+            resumed.cfg.insert("model".into(), json!("other-model"));
+        }
+        assert_eq!(resumed.run_turn(true).unwrap(), ("replied".into(), "ok".into()));
+        let kinds: &[&str] = if switch_model { &["summary", "rejected"] } else { &["rejected"] };
+        assert_eq!(request_kinds(&fake, "input_image")[3..], *kinds, "(a request with the image)");
+        assert!(!resumed.meta.contains_key("rejected_compaction"));
+    }
+}
+
 #[test]
 fn an_accepted_request_allows_the_next_summary() {
     let fake = serve(vec![

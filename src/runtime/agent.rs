@@ -532,6 +532,8 @@ struct SummaryInput {
 /// The conversation before a summary replaced its older part.
 struct Rollback {
     items: Vec<Value>,
+    /// What the summary was made from (a fingerprint), to not pay for the same one again.
+    summary: String,
     edited_pending: bool,
 }
 
@@ -1910,6 +1912,18 @@ because waiting does not start a server"),
         let keep = opts.get("keep_recent_tokens").and_then(Value::as_i64).unwrap_or(20000);
         let Some(prepared) = compaction::prepare(&self.items, keep) else { return Ok(None) };
         self.check_cancel()?;
+        // A follow-up may change the retained tail without changing the paid summary request at all.
+        let summary_key = compaction::fingerprint(&json!([
+            self.provider.name(),
+            self.cfg.get("model"),
+            self.cfg.get("api_base"),
+            prepared.previous,
+            prepared.history,
+            prepared.prefix,
+        ]));
+        if self.meta.get("rejected_compaction").and_then(Value::as_str) == Some(&summary_key) {
+            return Ok(None);
+        }
         let (original, was_pending) = (self.items.clone(), self.edited_pending);
         let original_cfg = self.cfg.clone();
         let (last_context, context_est) = (self.meta.get("last_context_tokens").cloned(), self.context_est);
@@ -2029,8 +2043,9 @@ because waiting does not start a server"),
         };
         self.check_cancel()?;
         let mut kept = prepared.kept;
-        if self.provider.name() == providers::ANTHROPIC {
-            // Thinking is bound to the old prefix. The archive and a rollback keep it.
+        if [providers::ANTHROPIC, providers::RESPONSES].contains(&self.provider.name()) {
+            // Signed thinking and encrypted reasoning belong to the prefix the summary replaced. The archive and a
+            // rollback keep them.
             self.provider.strip_reasoning(&mut kept);
         }
         let mut replacement = vec![self.provider.user(&[json!({"type": "input_text",
@@ -2073,7 +2088,7 @@ because waiting does not start a server"),
             "old_items": original.len(), "new_items": new_items, "archive": archive.to_string_lossy(),
                 "reason": reason, "fallback": !enabled}),
         );
-        Ok(Some(Rollback { items: original, edited_pending: was_pending }))
+        Ok(Some(Rollback { items: original, summary: summary_key, edited_pending: was_pending }))
     }
 
     // ---- tools ------------------------------------------------------------------------------------------------- //
@@ -2630,27 +2645,10 @@ because waiting does not start a server"),
                         }
                         return Ok(("context_full".into(), self.context_full()));
                     }
-                    if exc.rejects_transcript_edit() {
-                        if let Some(before) = rollback.take() {
-                            // Retrying the restored, over-threshold history would pay for the same summary again.
-                            self.items = before.items;
-                            self.edited_pending = before.edited_pending;
-                            self.context_est = Some(self.context_tokens());
-                            let body = util::clip(&exc.body, 1500);
-                            self.journal("transcript_revert", json!({"reason": "compaction", "error": body}));
-                            self.save_transcript(true)?;
-                            self.save_meta();
-                            return Ok((
-                                "error".into(),
-                                format!(
-                                    "The service rejected the compacted conversation. Restored the original and \
-                                     stopped to avoid repeated summary charges. {}",
-                                    self.failure_text(&exc)
-                                ),
-                            ));
-                        }
-                    }
-                    if self.edited_pending
+                    // Only a manual edit reverts at once. A compacted tail may just need the same image, tool-pair or
+                    // reasoning repair as an ordinary request, without paying for a new summary.
+                    if rollback.is_none()
+                        && self.edited_pending
                         && exc.rejects_transcript_edit()
                         && self.state_dir.join("transcript.last_good.json").is_file()
                         && self.restore_last_good()
@@ -2709,6 +2707,27 @@ because waiting does not start a server"),
                         self.save_meta();
                         continue;
                     }
+                    if exc.rejects_transcript_edit() {
+                        if let Some(before) = rollback.take() {
+                            // Retrying the restored, over-threshold history would pay for the same summary again.
+                            self.meta.insert("rejected_compaction".into(), json!(before.summary));
+                            self.items = before.items;
+                            self.edited_pending = before.edited_pending;
+                            self.context_est = Some(self.context_tokens());
+                            let body = util::clip(&exc.body, 1500);
+                            self.journal("transcript_revert", json!({"reason": "compaction", "error": body}));
+                            self.save_transcript(true)?;
+                            self.save_meta();
+                            return Ok((
+                                "error".into(),
+                                format!(
+                                    "The service rejected the compacted conversation. Restored the original and \
+                                     stopped to avoid repeated summary charges. {}",
+                                    self.failure_text(&exc)
+                                ),
+                            ));
+                        }
+                    }
                     if exc.code.as_deref() == Some(USAGE_LIMIT_CODE) {
                         return Ok((
                             "stopped_usage_limit".into(),
@@ -2733,6 +2752,7 @@ because waiting does not start a server"),
                     return Ok(("error".into(), self.failure_text(&exc)));
                 }
             };
+            self.meta.shift_remove("rejected_compaction");
             self.edited_pending = false; // the API accepted what we sent
             self.account(&resp);
             rollback = None;
