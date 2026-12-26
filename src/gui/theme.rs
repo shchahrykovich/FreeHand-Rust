@@ -18,7 +18,10 @@ pub struct Palette {
     pub ink: Color32,
     pub soft: Color32,
     pub muted: Color32,
+    /// The lightest grey words may have (4.5:1 on `bg` and `side`).
     pub faint: Color32,
+    /// Lighter still, for lines and dots, never for words.
+    pub edge: Color32,
     pub hair: Color32,
     pub hover: Color32,
     pub press: Color32,
@@ -55,8 +58,9 @@ pub fn palette(dark: bool) -> Palette {
             raised: hex(0x18181c),
             ink: hex(0xededef),
             soft: hex(0xc9c9cf),
-            muted: hex(0x9b9ba4),
-            faint: hex(0x6b6b75),
+            muted: hex(0xa4a4ad),
+            faint: hex(0x84848f),
+            edge: hex(0x6b6b75),
             hair: hex(0x27272d),
             hover: rgba(255, 255, 255, 0.06),
             press: rgba(255, 255, 255, 0.1),
@@ -82,8 +86,9 @@ pub fn palette(dark: bool) -> Palette {
             raised: hex(0xffffff),
             ink: hex(0x18181b),
             soft: hex(0x3f3f46),
-            muted: hex(0x71717a),
-            faint: hex(0xa1a1aa),
+            muted: hex(0x5c5c65),
+            faint: hex(0x6e6e77),
+            edge: hex(0xa1a1aa),
             hair: hex(0xe4e4e7),
             hover: rgba(24, 24, 27, 0.05),
             press: rgba(24, 24, 27, 0.09),
@@ -120,6 +125,18 @@ pub const SPECTRUM: [Color32; 8] = [
     hex(0x3a78ff),
     hex(0x22c3f3),
 ];
+
+/// Every size of type is one of these (`--text-xs` to `--text-xl`) and so is every corner (`--radius-s` for a row in a
+/// list, `m` for a control, `l` for a card or menu, `xl` for a window).
+pub const XS: f32 = 11.0;
+pub const S: f32 = 12.0;
+pub const M: f32 = 13.0;
+pub const L: f32 = 14.0;
+pub const XL: f32 = 16.0;
+pub const RADIUS_S: u8 = 6;
+pub const RADIUS_M: u8 = 8;
+pub const RADIUS_L: u8 = 12;
+pub const RADIUS_XL: u8 = 16;
 
 /// Font weights beyond the regular one, as egui font families: the CSS uses 500 and 600.
 pub fn medium() -> FontFamily {
@@ -194,11 +211,11 @@ pub fn apply(ctx: &egui::Context, choice: &str) {
 }
 
 fn style(s: &mut egui::Style, p: &Palette) {
-    s.text_styles.insert(TextStyle::Body, font(14.0));
-    s.text_styles.insert(TextStyle::Button, font(13.0));
-    s.text_styles.insert(TextStyle::Small, font(12.0));
-    s.text_styles.insert(TextStyle::Heading, font_semibold(17.0));
-    s.text_styles.insert(TextStyle::Monospace, mono(12.5));
+    s.text_styles.insert(TextStyle::Body, font(L));
+    s.text_styles.insert(TextStyle::Button, font(M));
+    s.text_styles.insert(TextStyle::Small, font(S));
+    s.text_styles.insert(TextStyle::Heading, font_semibold(XL));
+    s.text_styles.insert(TextStyle::Monospace, mono(S));
     s.spacing.item_spacing = egui::vec2(8.0, 4.0);
     s.spacing.button_padding = egui::vec2(12.0, 6.0);
     s.spacing.interact_size.y = 28.0;
@@ -220,14 +237,14 @@ fn style(s: &mut egui::Style, p: &Palette) {
     v.selection.bg_fill = p.select;
     v.selection.stroke = Stroke::new(1.0, p.ink);
     v.window_stroke = Stroke::new(1.0, p.hair);
-    v.window_corner_radius = CornerRadius::same(14);
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_corner_radius = CornerRadius::same(RADIUS_XL);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_L);
     let shadow = Color32::from_black_alpha(if p.dark { 115 } else { 20 });
     v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: shadow };
     v.popup_shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: shadow };
     v.text_cursor.stroke = Stroke::new(1.5, p.ink);
     v.indent_has_left_vline = false;
-    let r = CornerRadius::same(8);
+    let r = CornerRadius::same(RADIUS_M);
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.bg;
     w.noninteractive.weak_bg_fill = p.bg;
@@ -253,4 +270,47 @@ fn style(s: &mut egui::Style, p: &Palette) {
     w.active.corner_radius = r;
     w.active.expansion = 0.0;
     w.open = w.active;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let c = egui::Rgba::from(c); // linear, as the WCAG formula wants it
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() + 0.05
+        };
+        (light(a) / light(b)).max(light(b) / light(a))
+    }
+
+    #[test]
+    fn every_grey_for_words_can_be_read() {
+        for dark in [false, true] {
+            let p = palette(dark);
+            for ground in [p.bg, p.side] {
+                for (name, words) in [("soft", p.soft), ("muted", p.muted), ("faint", p.faint)] {
+                    let ratio = contrast(words, ground);
+                    assert!(ratio >= 4.5, "{name} (dark: {dark}): {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_size_of_type_and_every_corner_is_of_the_scale() {
+        let literal = regex::Regex::new(
+            r"(?:theme::(?:font|font_medium|font_semibold|mono)|CornerRadius::same)\(\d|Look \{ size: \d",
+        );
+        let literal = literal.unwrap();
+        for (name, text) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("view.rs", include_str!("view.rs")),
+            ("questions.rs", include_str!("questions.rs")),
+            ("md.rs", include_str!("md.rs")),
+        ] {
+            let found: Vec<&str> = text.lines().filter(|l| literal.is_match(l)).collect();
+            assert!(found.is_empty(), "{name}: use a size of theme.rs: {found:?}");
+        }
+    }
 }

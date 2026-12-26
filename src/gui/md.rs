@@ -1,4 +1,4 @@
-//! A reply's Markdown, drawn as the Python page draws it (web/app.css `.say`): 14.5-point text with a line height
+//! A reply's Markdown, drawn as the Python page draws it (web/app.css `.say`): 14-point text with a line height
 //! of 1.68, code in a sentence on a tint, code blocks in a frame with the language and a copy button, tables with a
 //! line under each row. `parse` turns the text into blocks; `show` draws them.
 
@@ -236,8 +236,8 @@ pub fn parse(text: &str) -> Vec<Block> {
 
 // ---- drawing ------------------------------------------------------------------------------------------------------
 
-/// The text of a reply: 14.5 points, line height 1.68 (`.say`).
-pub const SIZE: f32 = 14.5;
+/// The text of a reply: 14 points, line height 1.68 (`.say`).
+pub const SIZE: f32 = theme::L;
 const LINE: f32 = 1.68;
 
 /// How a run of text looks: its size, weight and colour.
@@ -275,7 +275,7 @@ fn job(spans: &[Span], look: Look, p: &Palette, width: f32) -> LayoutJob {
         }
         if st.code {
             f.background = p.code_tint;
-            f.background_corner_radius = CornerRadius::same(5);
+            f.background_corner_radius = CornerRadius::same(theme::RADIUS_S);
             f.background_margin = Margin::symmetric(5, 1);
             f.expand_bg = 0.0;
         }
@@ -355,10 +355,10 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look) {
         Block::Paragraph(spans) => text(ui, spans, look),
         Block::Heading(level, spans) => {
             let size = match level {
-                1 => 19.0,
-                2 => 17.0,
-                3 => 15.5,
-                _ => 14.5,
+                1 => 1.4 * SIZE,
+                2 => 1.2 * SIZE,
+                3 => 1.08 * SIZE,
+                _ => SIZE,
             };
             text(ui, spans, Look { size, color: p.ink, weight: 600 });
         }
@@ -558,12 +558,12 @@ fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
     Frame::new()
         .fill(p.codebg)
         .stroke(Stroke::new(1.0, p.hair))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(theme::RADIUS_L))
         .inner_margin(Margin { left: 14, right: 12, top: 6, bottom: 12 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(lang).font(theme::font(11.5)).color(p.faint));
+                ui.label(egui::RichText::new(lang).font(theme::font(theme::S)).color(p.faint));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let copy = ui.add(icons::image("copy", 14.0, p.faint).sense(Sense::click()));
                     if copy.hovered() {
@@ -576,7 +576,7 @@ fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
             });
             ui.add_space(4.0);
             egui::ScrollArea::horizontal().id_salt(("code", text.len(), lang)).show(ui, |ui| {
-                let mut job = highlight(text, p, 12.5);
+                let mut job = highlight(text, p, theme::M);
                 job.wrap.max_width = f32::INFINITY;
                 ui.add(egui::Label::new(job).selectable(true).extend());
             });
@@ -588,8 +588,8 @@ fn table(ui: &mut Ui, head: &[Vec<Span>], rows: &[Vec<Vec<Span>>], p: &Palette) 
     if columns == 0 {
         return;
     }
-    let head_look = Look { size: 12.5, color: p.muted, weight: 600 };
-    let cell_look = Look { size: 13.5, color: p.ink, weight: 400 };
+    let head_look = Look { size: theme::S, color: p.muted, weight: 600 };
+    let cell_look = Look { size: theme::M, color: p.ink, weight: 400 };
     let measure = |ui: &Ui, spans: &[Span], look: Look| {
         ui.fonts_mut(|f| f.layout_job(job(spans, look, p, f32::INFINITY))).size().x
     };

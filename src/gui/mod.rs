@@ -577,7 +577,7 @@ impl App {
                 let text = if query.is_empty() { "Add a folder with + to start." } else { "Nothing found." };
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(text).font(theme::font(13.0)).color(p.faint));
+                    ui.label(RichText::new(text).font(theme::font(theme::M)).color(p.faint));
                 });
             }
             for (gi, g) in groups.iter().enumerate() {
@@ -635,7 +635,7 @@ impl App {
                 rect.left_center() + egui::vec2(36.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 "Settings",
-                theme::font(13.0),
+                theme::font(theme::M),
                 if hot { p.ink } else { p.soft },
             );
             if r.clicked() {
@@ -738,12 +738,12 @@ impl App {
                 wrap: egui::text::TextWrapping::truncate_at_width(width),
                 ..egui::text::LayoutJob::single_section(
                     title.clone(),
-                    egui::TextFormat::simple(theme::font_medium(14.0), p.ink),
+                    egui::TextFormat::simple(theme::font_medium(theme::L), p.ink),
                 )
             })
         });
         let crumb = (started && !project.is_empty())
-            .then(|| ui.fonts_mut(|f| f.layout_no_wrap(project.clone(), theme::font(11.0), p.muted)));
+            .then(|| ui.fonts_mut(|f| f.layout_no_wrap(project.clone(), theme::font(theme::XS), p.muted)));
         let height = title_g.size().y + crumb.as_ref().map_or(0.0, |c| c.size().y + 2.0);
         let mut y = rect.center().y - height / 2.0;
         if let Some(c) = crumb {
@@ -784,12 +784,12 @@ impl App {
         } else {
             chat.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
         };
-        let lead = ui.fonts_mut(|f| f.layout_no_wrap("Work in ".into(), theme::font(14.5), p.muted));
-        let bold = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font_semibold(14.5), p.ink));
+        let lead = ui.fonts_mut(|f| f.layout_no_wrap("Work in ".into(), theme::font(theme::L), p.muted));
+        let bold = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font_semibold(theme::L), p.ink));
         let w = 16.0 + 8.0 + lead.size().x + bold.size().x + 8.0 + 13.0 + 28.0;
         let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
         if r.hovered() {
-            ui.painter().rect_filled(rect, 8.0, p.hover);
+            ui.painter().rect_filled(rect, theme::RADIUS_M, p.hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let cy = rect.center().y;
@@ -854,7 +854,7 @@ impl App {
         let frame = Frame::new()
             .fill(p.raised)
             .stroke(Stroke::new(1.0, p.hair))
-            .corner_radius(CornerRadius::same(14))
+            .corner_radius(CornerRadius::same(theme::RADIUS_XL))
             .inner_margin(Margin::symmetric(22, 20))
             .shadow(egui::Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(60) });
         let modal = egui::Modal::new(Id::unique("dialog")).frame(frame);
@@ -865,7 +865,7 @@ impl App {
                     title(ui, "Rename the conversation", p);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut text)
-                            .font(theme::font(14.0))
+                            .font(theme::font(theme::L))
                             .margin(Margin::symmetric(10, 7))
                             .desired_width(f32::INFINITY),
                     );
@@ -950,7 +950,7 @@ impl App {
                     Frame::new()
                         .fill(p.side)
                         .stroke(Stroke::new(1.0, p.hair))
-                        .corner_radius(CornerRadius::same(9))
+                        .corner_radius(CornerRadius::same(theme::RADIUS_M))
                         .inner_margin(Margin::symmetric(11, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -959,7 +959,7 @@ impl App {
                                 icons::icon(ui, "folder", 15.0, p.muted);
                                 let path = session::project_key(&cwd);
                                 let shown = short_path(&path);
-                                let text = RichText::new(shown).font(theme::mono(12.5)).color(p.soft);
+                                let text = RichText::new(shown).font(theme::mono(theme::S)).color(p.soft);
                                 ui.add(egui::Label::new(text).wrap()).on_hover_text(path);
                             });
                         });
@@ -1008,7 +1008,7 @@ impl App {
     fn settings_page(&mut self, ui: &mut Ui, keep: &mut bool, p: &Palette) {
         ui.set_width(560.0);
         ui.allocate_ui_with_layout(egui::vec2(560.0, 30.0), egui::Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Settings").font(theme::font_semibold(15.5)).color(p.ink));
+            ui.label(RichText::new("Settings").font(theme::font_semibold(theme::XL)).color(p.ink));
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if view::icon_button(ui, "close", 16.0, 28.0, p.muted, "Close (Esc)").clicked() {
                     *keep = false;
@@ -1071,7 +1071,7 @@ impl App {
                 ui.add(egui::Spinner::new().size(12.0).color(p.faint));
                 let text =
                     if *what == "ChatGPT sign-in" { "Finish the sign-in in your browser…" } else { "Working…" };
-                ui.label(RichText::new(text).font(theme::font(12.5)).color(p.muted));
+                ui.label(RichText::new(text).font(theme::font(theme::S)).color(p.muted));
             });
         }
         group_label(ui, "API keys", p);
@@ -1113,7 +1113,7 @@ impl App {
             detail_row(ui, "More services", "Groq, xAI, Mistral, Bedrock, Azure, Kimi, Qwen…", p, |ui| {
                 let mut pick: Option<usize> = None;
                 egui::ComboBox::from_id_salt("key-service")
-                    .selected_text(RichText::new("Choose…").font(theme::font(13.0)))
+                    .selected_text(RichText::new("Choose…").font(theme::font(theme::M)))
                     .width(190.0)
                     .show_ui(ui, |ui| {
                         for (i, s) in KEY_SERVICES.iter().enumerate().filter(|(i, _)| !is_common(*i)) {
@@ -1133,7 +1133,7 @@ impl App {
             ui.add_space(4.0);
             let note = "Claude models need an Anthropic API key: Anthropic has no sign-in. \
                         Keys are saved in auth.json in Freehand's folder, readable only by you.";
-            ui.add(egui::Label::new(RichText::new(note).font(theme::font(12.0)).color(p.faint)).wrap());
+            ui.add(egui::Label::new(RichText::new(note).font(theme::font(theme::S)).color(p.faint)).wrap());
             ui.add_space(8.0);
         });
         ui.add_space(14.0);
@@ -1142,7 +1142,7 @@ impl App {
             crate::runtime::agent::RUST_VERSION,
             auth::home().display()
         );
-        ui.label(RichText::new(about).font(theme::font(11.5)).color(p.faint));
+        ui.label(RichText::new(about).font(theme::font(theme::S)).color(p.faint));
     }
 }
 
@@ -1156,7 +1156,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.key_text)
                     .password(true)
                     .hint_text(RichText::new(env).color(p.faint))
-                    .font(theme::font(13.0))
+                    .font(theme::font(theme::M))
                     .margin(Margin::symmetric(10, 6))
                     .desired_width(ui.available_width() - 190.0),
             );
@@ -1185,7 +1185,10 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            ui.checkbox(&mut self.key_default, RichText::new("Use it for new conversations").font(theme::font(13.0)));
+            ui.checkbox(
+                &mut self.key_default,
+                RichText::new("Use it for new conversations").font(theme::font(theme::M)),
+            );
         });
         ui.add_space(4.0);
     }
@@ -1329,7 +1332,7 @@ fn nav_row(ui: &mut Ui, icon: &str, text: &str, kbd: &str, look: NavLook, p: &Pa
     let primary = look == NavLook::Primary;
     let fill = if primary { Some(if r.hovered() { p.hover } else { p.press }) } else { r.hovered().then_some(p.hover) };
     if let Some(f) = fill {
-        ui.painter().rect_filled(rect, 8.0, f);
+        ui.painter().rect_filled(rect, theme::RADIUS_M, f);
     }
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1343,12 +1346,18 @@ fn nav_row(ui: &mut Ui, icon: &str, text: &str, kbd: &str, look: NavLook, p: &Pa
         p.muted,
     );
     let (font, color) = if primary {
-        (theme::font_medium(13.0), p.ink)
+        (theme::font_medium(theme::M), p.ink)
     } else {
-        (theme::font(13.0), if r.hovered() { p.ink } else { p.soft })
+        (theme::font(theme::M), if r.hovered() { p.ink } else { p.soft })
     };
     ui.painter().text(egui::pos2(rect.left() + 36.0, cy), egui::Align2::LEFT_CENTER, text, font, color);
-    ui.painter().text(egui::pos2(rect.right() - 10.0, cy), egui::Align2::RIGHT_CENTER, kbd, theme::mono(11.0), p.faint);
+    ui.painter().text(
+        egui::pos2(rect.right() - 10.0, cy),
+        egui::Align2::RIGHT_CENTER,
+        kbd,
+        theme::mono(theme::XS),
+        p.faint,
+    );
     r
 }
 
@@ -1358,7 +1367,7 @@ fn section_head(ui: &mut Ui, text: &str, p: &Palette) -> bool {
     ui.horizontal(|ui| {
         ui.set_height(30.0);
         ui.add_space(8.0);
-        ui.label(RichText::new(text).font(theme::font_medium(11.5)).color(p.faint));
+        ui.label(RichText::new(text).font(theme::font_medium(theme::S)).color(p.faint));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             add = view::icon_button(ui, "plus", 15.0, 24.0, p.muted, "Add a project folder").clicked();
         });
@@ -1399,7 +1408,7 @@ fn project_head(ui: &mut Ui, g: &store::Project, look: HeadLook, i: usize, p: &P
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     let hot = r.hovered() || ui.rect_contains_pointer(rect);
     if hot {
-        ui.painter().rect_filled(rect, 8.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_M, p.hover);
     }
     let cy = rect.center().y;
     let icon = if folded || g.path.is_none() { "folder" } else { "folderOpen" };
@@ -1416,7 +1425,7 @@ fn project_head(ui: &mut Ui, g: &store::Project, look: HeadLook, i: usize, p: &P
         wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 90.0),
         ..egui::text::LayoutJob::single_section(
             g.name.clone(),
-            egui::TextFormat::simple(theme::font_medium(13.0), color),
+            egui::TextFormat::simple(theme::font_medium(theme::M), color),
         )
     };
     let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -1430,7 +1439,7 @@ fn project_head(ui: &mut Ui, g: &store::Project, look: HeadLook, i: usize, p: &P
     }
     if let Some(count) = count.filter(|_| !hot) {
         let at = egui::pos2(rect.right() - 8.0, cy);
-        ui.painter().text(at, egui::Align2::RIGHT_CENTER, count, theme::font(11.5), p.faint);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, count, theme::font(theme::S), p.faint);
     }
     let mut out = None;
     if hot && g.path.is_some() {
@@ -1473,9 +1482,9 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 29.0), Sense::click());
     let hot = r.hovered() || ui.rect_contains_pointer(rect);
     if s.current {
-        ui.painter().rect_filled(rect, 8.0, p.press);
+        ui.painter().rect_filled(rect, theme::RADIUS_M, p.press);
     } else if hot {
-        ui.painter().rect_filled(rect, 8.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_M, p.hover);
     }
     let cy = rect.center().y;
     let dot = egui::pos2(rect.left() + 12.5, cy);
@@ -1485,7 +1494,7 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
         icons::paint(ui, Rect::from_center_size(dot, egui::vec2(12.0, 12.0)), "pencil", 12.0, p.muted);
     }
     let title = if row.title.is_empty() { "New conversation" } else { row.title.as_str() };
-    let (font, color) = if s.current { (theme::font_medium(13.5), p.ink) } else { (theme::font(13.5), p.soft) };
+    let (font, color) = if s.current { (theme::font_medium(theme::M), p.ink) } else { (theme::font(theme::M), p.soft) };
     let job = egui::text::LayoutJob {
         wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0 - 44.0),
         ..egui::text::LayoutJob::single_section(title.to_string(), egui::TextFormat::simple(font, color))
@@ -1509,7 +1518,7 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
             _ => (store::age(now, row.asked), p.faint),
         };
         let at = egui::pos2(rect.right() - 8.0, cy);
-        ui.painter().text(at, egui::Align2::RIGHT_CENTER, text, theme::font(11.5), color);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, text, theme::font(theme::S), color);
     }
     if out.is_none() && r.clicked() {
         out = Some(Click::Open(row.dir.clone()));
@@ -1525,12 +1534,12 @@ fn view_all(ui: &mut Ui, list: &List, left: f32, p: &Palette) -> bool {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::click());
     let color = if r.hovered() { p.ink } else { p.muted };
     if r.hovered() {
-        ui.painter().rect_filled(rect, 7.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let text = format!("View all {}", list.kind());
     let at = rect.left_center() + egui::vec2(left, 0.0);
-    let drawn = ui.painter().text(at, egui::Align2::LEFT_CENTER, text, theme::font_medium(12.5), color);
+    let drawn = ui.painter().text(at, egui::Align2::LEFT_CENTER, text, theme::font_medium(theme::S), color);
     let chev = Rect::from_center_size(egui::pos2(drawn.right() + 9.5, rect.center().y), egui::vec2(13.0, 13.0));
     icons::paint(ui, chev, "chev", 13.0, color);
     r.clicked()
@@ -1540,7 +1549,7 @@ fn view_all(ui: &mut Ui, list: &List, left: f32, p: &Palette) -> bool {
 fn browse_head(ui: &mut Ui, b: &mut Browse, total: usize, p: &Palette) -> Option<ListKey> {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
     if r.hovered() {
-        ui.painter().rect_filled(rect, 7.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let cy = rect.center().y;
@@ -1552,13 +1561,13 @@ fn browse_head(ui: &mut Ui, b: &mut Browse, total: usize, p: &Palette) -> Option
         (_, n) => n.to_string(),
     };
     let at = egui::pos2(rect.right() - 8.0, cy);
-    let count = ui.painter().text(at, egui::Align2::RIGHT_CENTER, count, theme::font(12.0), p.muted);
+    let count = ui.painter().text(at, egui::Align2::RIGHT_CENTER, count, theme::font(theme::S), p.muted);
     let left = rect.left() + 27.0;
     let job = egui::text::LayoutJob {
         wrap: egui::text::TextWrapping::truncate_at_width(count.left() - 8.0 - left),
         ..egui::text::LayoutJob::single_section(
             b.list.title().to_string(),
-            egui::TextFormat::simple(theme::font_semibold(14.0), p.ink),
+            egui::TextFormat::simple(theme::font_semibold(theme::L), p.ink),
         )
     };
     let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -1590,7 +1599,7 @@ fn period_head(ui: &mut Ui, text: &str, p: &Palette) {
     ui.add_space(12.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
     let at = rect.left_center() + egui::vec2(8.0, 0.0);
-    ui.painter().text(at, egui::Align2::LEFT_CENTER, text, theme::font_medium(11.5), p.muted);
+    ui.painter().text(at, egui::Align2::LEFT_CENTER, text, theme::font_medium(theme::S), p.muted);
 }
 
 /// A search field of the sidebar, focused by the id *name*.
@@ -1598,7 +1607,7 @@ fn search_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str, p: &Pale
     Frame::new()
         .fill(p.raised)
         .stroke(Stroke::new(1.0, p.muted))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(theme::RADIUS_M))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1608,7 +1617,7 @@ fn search_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str, p: &Pale
                     egui::TextEdit::singleline(text)
                         .id(Id::unique(name))
                         .hint_text(RichText::new(hint).color(p.faint))
-                        .font(theme::font(13.0))
+                        .font(theme::font(theme::M))
                         .frame(Frame::new())
                         .desired_width(f32::INFINITY),
                 )
@@ -1625,7 +1634,7 @@ fn note_row(ui: &mut Ui, text: &str, p: &Palette) {
         rect.left_center() + egui::vec2(24.0, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
-        theme::font(12.0),
+        theme::font(theme::S),
         p.faint,
     );
 }
@@ -1647,13 +1656,13 @@ fn short_path(path: &str) -> String {
 
 /// A dialog's title (`dialog h2`).
 fn title(ui: &mut Ui, text: &str, p: &Palette) {
-    ui.label(RichText::new(text).font(theme::font_semibold(15.5)).color(p.ink));
+    ui.label(RichText::new(text).font(theme::font_semibold(theme::XL)).color(p.ink));
     ui.add_space(6.0);
 }
 
 /// A dialog's text (`dialog p`).
 fn body(ui: &mut Ui, text: &str, p: &Palette) {
-    ui.add(egui::Label::new(RichText::new(text).font(theme::font(13.0)).color(p.muted)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).font(theme::font(theme::M)).color(p.muted)).wrap());
 }
 
 /// Buttons on the right of a dialog (`dialog .row`), first the one that does it. A row of its own height: a
@@ -1671,18 +1680,18 @@ fn choice(ui: &mut Ui, label: &str, detail: &str, p: &Palette) -> bool {
     let width = ui.available_width();
     let r = Frame::new()
         .stroke(Stroke::new(1.0, p.hair))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(theme::RADIUS_L))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(width - 24.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(label).font(theme::font_medium(13.5)).color(p.ink));
-            ui.label(RichText::new(detail).font(theme::font(12.5)).color(p.muted));
+            ui.label(RichText::new(label).font(theme::font_medium(theme::M)).color(p.ink));
+            ui.label(RichText::new(detail).font(theme::font(theme::S)).color(p.muted));
         })
         .response
         .interact(Sense::click());
     if r.hovered() {
-        ui.painter().rect_filled(r.rect, 10.0, p.hover);
+        ui.painter().rect_filled(r.rect, theme::RADIUS_L, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     r.clicked()
@@ -1691,10 +1700,10 @@ fn choice(ui: &mut Ui, label: &str, detail: &str, p: &Palette) -> bool {
 /// A button (`.btn`; `.btn.ink` for the one that does it); true when clicked.
 fn button(ui: &mut Ui, text: &str, primary: bool, p: &Palette) -> bool {
     let (fill, color, stroke) = if primary { (p.ink, p.bg, p.ink) } else { (p.raised, p.ink, p.hair) };
-    let b = egui::Button::new(RichText::new(text).font(theme::font_medium(13.0)).color(color))
+    let b = egui::Button::new(RichText::new(text).font(theme::font_medium(theme::M)).color(color))
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(theme::RADIUS_M))
         .min_size(egui::vec2(0.0, 30.0));
     let r = ui.add(b);
     if r.hovered() {
@@ -1707,7 +1716,7 @@ fn group_label(ui: &mut Ui, text: &str, p: &Palette) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.add_space(4.0);
-        ui.label(RichText::new(text).font(theme::font_medium(11.5)).color(p.faint));
+        ui.label(RichText::new(text).font(theme::font_medium(theme::S)).color(p.faint));
     });
     ui.add_space(6.0);
 }
@@ -1716,7 +1725,7 @@ fn group(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(p.bg)
         .stroke(Stroke::new(1.0, p.hair))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::RADIUS_L))
         .inner_margin(Margin::symmetric(0, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1729,7 +1738,7 @@ fn setting_row(ui: &mut Ui, label: &str, p: &Palette, control: impl FnOnce(&mut 
     ui.horizontal(|ui| {
         ui.set_min_height(36.0);
         ui.add_space(14.0);
-        ui.label(RichText::new(label).font(theme::font(13.5)).color(p.ink));
+        ui.label(RichText::new(label).font(theme::font(theme::L)).color(p.ink));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(14.0);
             control(ui);
@@ -1744,8 +1753,8 @@ fn detail_row(ui: &mut Ui, label: &str, detail: &str, p: &Palette, control: impl
         ui.add_space(14.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(label).font(theme::font(13.5)).color(p.ink));
-            ui.label(RichText::new(detail).font(theme::font(12.0)).color(p.muted));
+            ui.label(RichText::new(label).font(theme::font(theme::L)).color(p.ink));
+            ui.label(RichText::new(detail).font(theme::font(theme::M)).color(p.muted));
         });
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(14.0);
@@ -1873,7 +1882,7 @@ impl eframe::App for App {
                     view::popup_frame(&p).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                         ui.set_max_width(520.0);
                         let color = if error { p.red } else { p.ink };
-                        ui.add(egui::Label::new(RichText::new(text).font(theme::font(13.0)).color(color)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).font(theme::font(theme::M)).color(color)).wrap());
                     });
                 });
                 ctx.request_repaint_after(Duration::from_millis(500));

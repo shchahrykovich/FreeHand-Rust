@@ -66,7 +66,7 @@ fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut V
     } else {
         Frame::new().inner_margin(Margin::symmetric(8, 0))
     };
-    frame.corner_radius(CornerRadius::same(12)).show(ui, |ui| {
+    frame.corner_radius(CornerRadius::same(theme::RADIUS_L)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         head(ui, request, &mut state, p);
         if !state.open {
@@ -103,7 +103,7 @@ fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut V
             };
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.add_space(8.0);
-                ui.label(RichText::new(note).font(theme::font(12.5)).color(p.muted));
+                ui.label(RichText::new(note).font(theme::font(theme::S)).color(p.muted));
             });
         });
     });
@@ -121,15 +121,15 @@ fn head(ui: &mut Ui, request: &Request, state: &mut Card, p: &Palette) {
         let title = &request.questions[state.at].title;
         let (left, right) = (22.0, if pager { 4.0 } else { 26.0 });
         let galley = if state.open {
-            ui.fonts_mut(|f| f.layout(title.clone(), theme::font_semibold(14.0), p.ink, width - left - right))
+            ui.fonts_mut(|f| f.layout(title.clone(), theme::font_semibold(theme::L), p.ink, width - left - right))
         } else {
             let answer = state.answer(request, state.at);
             let text = if answer.is_empty() { title.clone() } else { format!("{title} · {answer}") };
-            ui.fonts_mut(|f| f.layout_job(line(&text, theme::font(13.0), p.muted, width - left - right)))
+            ui.fonts_mut(|f| f.layout_job(line(&text, theme::font(theme::M), p.muted, width - left - right)))
         };
         let (rect, r) = ui.allocate_exact_size(egui::vec2(width, (galley.size().y + 8.0).max(28.0)), Sense::click());
         if r.hovered() {
-            ui.painter().rect_filled(rect, 8.0, p.hover);
+            ui.painter().rect_filled(rect, theme::RADIUS_M, p.hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         ui.painter().circle_filled(egui::pos2(rect.left() + 11.0, rect.top() + 14.0), 3.0, p.pink);
@@ -150,7 +150,7 @@ fn head(ui: &mut Ui, request: &Request, state: &mut Card, p: &Palette) {
                     state.at -= 1;
                 }
             });
-            let place = RichText::new(format!("{} / {count}", at + 1)).font(theme::font(12.0)).color(p.muted);
+            let place = RichText::new(format!("{} / {count}", at + 1)).font(theme::font(theme::S)).color(p.muted);
             ui.add_sized([36.0, 28.0], egui::Label::new(place));
             ui.add_enabled_ui(at + 1 < count, |ui| {
                 if icon_button(ui, "chev", 14.0, 28.0, p.muted, "Go to next question").clicked() {
@@ -167,7 +167,7 @@ fn options(ui: &mut Ui, q: &Question, state: &mut Card, at: usize, id: Id, p: &P
         let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), Sense::click());
         let on = state.picks[at] == Some(k);
         choice(ui, rect, Some(k + 1), on, r.hovered(), p);
-        let (font, color) = if on { (theme::font_medium(13.5), p.ink) } else { (theme::font(13.5), p.soft) };
+        let (font, color) = if on { (theme::font_medium(theme::M), p.ink) } else { (theme::font(theme::M), p.soft) };
         let galley = ui.fonts_mut(|f| f.layout_job(line(text, font, color, rect.width() - 60.0)));
         ui.painter().galley(egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, color);
         if r.hovered() {
@@ -188,7 +188,7 @@ fn options(ui: &mut Ui, q: &Question, state: &mut Card, at: usize, id: Id, p: &P
         egui::TextEdit::singleline(&mut state.typed[at])
             .id(id.with(("other", at)))
             .hint_text(RichText::new(hint).color(p.faint))
-            .font(theme::font(13.5))
+            .font(theme::font(theme::M))
             .text_color(p.ink)
             .frame(Frame::new())
             .margin(Margin::ZERO)
@@ -207,12 +207,12 @@ fn options(ui: &mut Ui, q: &Question, state: &mut Card, at: usize, id: Id, p: &P
 /// The ground of an answer's row (`.answer-choice`): its number, and a check when it is the answer.
 fn choice(ui: &Ui, rect: Rect, number: Option<usize>, on: bool, hot: bool, p: &Palette) {
     if on || hot {
-        ui.painter().rect_filled(rect, 8.0, if on { p.press } else { p.hover });
+        ui.painter().rect_filled(rect, theme::RADIUS_M, if on { p.press } else { p.hover });
     }
     if let Some(n) = number {
         let color: Color32 = if on { p.muted } else { p.faint };
         let at = egui::pos2(rect.left() + 15.0, rect.center().y);
-        ui.painter().text(at, egui::Align2::CENTER_CENTER, n.to_string(), theme::font(12.0), color);
+        ui.painter().text(at, egui::Align2::CENTER_CENTER, n.to_string(), theme::font(theme::S), color);
     }
     if on {
         let at = egui::pos2(rect.right() - 15.0, rect.center().y);

@@ -153,7 +153,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
             }
             if !busy && !chat.status.is_empty() {
                 ui.add_space(10.0);
-                ui.add(egui::Label::new(RichText::new(&chat.status).font(theme::font(12.0)).color(p.faint)).wrap());
+                ui.add(egui::Label::new(RichText::new(&chat.status).font(theme::font(theme::S)).color(p.faint)).wrap());
             }
             ui.add_space(32.0);
         });
@@ -162,7 +162,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
 
 /// How a turn ended (`.receipt`). Of a failure only the mark is red: a paragraph of red is hard to read.
 fn note(ui: &mut Ui, text: &str, error: bool, p: &Palette) {
-    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap();
+    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(theme::S)).color(color)).wrap();
     if !error {
         ui.add(label(p.faint));
         return;
@@ -180,7 +180,7 @@ fn note(ui: &mut Ui, text: &str, error: bool, p: &Palette) {
 /// A line about the work itself: a context edit, or a retry or a failed compaction (*warn*), tinted as the notice over
 /// the composer is.
 fn event(ui: &mut Ui, text: &str, warn: bool, p: &Palette) {
-    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(12.5)).color(color)).wrap();
+    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(theme::S)).color(color)).wrap();
     ui.horizontal_top(|ui| {
         ui.spacing_mut().interact_size.y = 20.0;
         ui.add_space(18.0);
@@ -210,7 +210,7 @@ fn working(ui: &mut Ui, text: &str, p: &Palette) {
     for (k, c) in chars.iter().enumerate() {
         let near = (1.0 - ((k as f32 - at).abs() / 4.0)).clamp(0.0, 1.0);
         let color = p.muted.lerp_to_gamma(p.ink, near);
-        job.append(&c.to_string(), 0.0, TextFormat::simple(theme::font(13.0), color));
+        job.append(&c.to_string(), 0.0, TextFormat::simple(theme::font(theme::M), color));
     }
     ui.label(job);
     ui.ctx().request_repaint();
@@ -228,14 +228,14 @@ fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
         })
     };
     if let Some(tag) = tag {
-        let g = ui.fonts_mut(|f| f.layout_no_wrap(tag.to_string(), theme::font(12.0), p.faint));
+        let g = ui.fonts_mut(|f| f.layout_no_wrap(tag.to_string(), theme::font(theme::S), p.faint));
         right(ui, g.size().x, &mut |ui| {
             ui.label(g.clone());
         });
         ui.add_space(4.0);
     }
     let share = if ui.ctx().content_rect().width() <= 600.0 { 0.92 } else { 0.8 };
-    let font = if mono { theme::mono(12.5) } else { theme::font(14.5) };
+    let font = if mono { theme::mono(theme::S) } else { theme::font(theme::L) };
     let line_height = Some((font.size * 1.55).round());
     let shown = if mono { clip_lines(text, 20) } else { text.to_string() };
     let mut job = LayoutJob::default();
@@ -245,11 +245,16 @@ fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
     right(ui, galley.size().x + 2.0 * PAD.x, &mut |ui| {
         let bubble = Frame::new()
             .fill(p.bg.lerp_to_gamma(p.ink, 0.07))
-            .corner_radius(CornerRadius::same(18))
+            .corner_radius(CornerRadius::same(theme::RADIUS_XL))
             .inner_margin(Margin::symmetric(PAD.x as i8, PAD.y as i8))
             .show(ui, |ui| ui.add(egui::Label::new(galley.clone()).selectable(true)));
         if tag.is_some() && !mono {
-            dashed_outline(ui, bubble.response.rect.shrink(0.5), 17.5, p.ink.gamma_multiply(0.24));
+            dashed_outline(
+                ui,
+                bubble.response.rect.shrink(0.5),
+                f32::from(theme::RADIUS_XL) - 0.5,
+                p.ink.gamma_multiply(0.24),
+            );
         }
     });
 }
@@ -276,7 +281,7 @@ pub fn icon_button(ui: &mut Ui, name: &str, size: f32, box_size: f32, color: Col
     let (rect, r) = ui.allocate_exact_size(egui::vec2(box_size, box_size), Sense::click());
     let hot = r.hovered() || r.has_focus();
     if hot {
-        ui.painter().rect_filled(rect, 6.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     icons::paint(ui, rect, name, size, if hot { p.ink } else { color });
@@ -303,7 +308,7 @@ fn reply_foot(ui: &mut Ui, text: &str, dir: Option<PathBuf>, ended: Option<f64>,
         }
         if let Some(t) = ended {
             ui.add_space(6.0);
-            ui.label(RichText::new(clock(t)).font(theme::font(12.0)).color(p.faint));
+            ui.label(RichText::new(clock(t)).font(theme::font(theme::S)).color(p.faint));
         }
     });
 }
@@ -316,7 +321,7 @@ fn work(ui: &mut Ui, w: &Work, id: Id, s: &Shown, doing: &str, p: &Palette) {
     ui.add_space(12.0);
     let mut open = running || ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     if !running {
-        let font = theme::font(13.0);
+        let font = theme::font(theme::M);
         let label = w.label(now);
         let galley = ui.fonts_mut(|f| f.layout_no_wrap(label, font, p.muted));
         let size = egui::vec2(galley.size().x + 18.0, 22.0);
@@ -371,10 +376,10 @@ fn steps(ui: &mut Ui, w: &Work, id: Id, thinking: &str, p: &Palette) {
                     ui.add_space(18.0);
                     ui.vertical(|ui| {
                         if !title.is_empty() {
-                            ui.label(RichText::new(title).font(theme::font_medium(13.0)).color(p.soft));
+                            ui.label(RichText::new(title).font(theme::font_medium(theme::M)).color(p.soft));
                         }
                         if thinking == "full" && !body.is_empty() {
-                            let look = md::Look { size: 13.5, color: p.muted, weight: 400 };
+                            let look = md::Look { size: theme::M, color: p.muted, weight: 400 };
                             for b in md::parse(body) {
                                 if let md::Block::Paragraph(spans) = b {
                                     md::text(ui, &spans, look);
@@ -441,7 +446,7 @@ fn tool_step(ui: &mut Ui, step: ToolStep, id: Id, p: &Palette) -> egui::Pos2 {
     } else if failed {
         painter.circle_filled(dot, 4.25, p.red);
     } else {
-        painter.circle(dot, 3.5, p.bg, Stroke::new(1.5, p.faint));
+        painter.circle(dot, 3.5, p.bg, Stroke::new(1.5, p.edge));
     }
     // the time, or what ended it: "exit 0, 0.1s" shows as "0.1s"
     let shown = match status {
@@ -456,15 +461,15 @@ fn tool_step(ui: &mut Ui, step: ToolStep, id: Id, p: &Palette) -> egui::Pos2 {
     } else {
         p.faint
     };
-    let status_galley = ui.fonts_mut(|f| f.layout_no_wrap(shown, theme::font(12.0), status_color));
+    let status_galley = ui.fonts_mut(|f| f.layout_no_wrap(shown, theme::font(theme::S), status_color));
     let right = rect.right() - 16.0;
     let sx = right - status_galley.size().x;
     let text_left = rect.left() + 18.0;
     let room = sx - text_left - 10.0;
     let (title, font) = if description.is_empty() {
-        (command.lines().next().unwrap_or("").to_string(), theme::mono(12.5))
+        (command.lines().next().unwrap_or("").to_string(), theme::mono(theme::S))
     } else {
-        (description.to_string(), theme::font(13.0))
+        (description.to_string(), theme::font(theme::M))
     };
     let color = if hot { p.ink } else { p.soft };
     let galley = ui.fonts_mut(|f| f.layout_job(line(&title, font, color, room)));
@@ -499,7 +504,7 @@ fn pre(ui: &mut Ui, text: &str, id: Id, p: &Palette) {
     Frame::new()
         .fill(p.codebg)
         .stroke(Stroke::new(1.0, p.hair))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(theme::RADIUS_M))
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -510,7 +515,7 @@ fn pre(ui: &mut Ui, text: &str, id: Id, p: &Palette) {
                     text,
                     0.0,
                     TextFormat {
-                        font_id: theme::mono(12.0),
+                        font_id: theme::mono(theme::S),
                         color: p.soft,
                         line_height: Some(18.6),
                         ..Default::default()
@@ -532,7 +537,7 @@ fn alert_mark(ui: &mut Ui, color: Color32) {
 fn tinted(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.bg.lerp_to_gamma(p.amber, 0.13))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::RADIUS_L))
         .inner_margin(Margin::symmetric(11, 7))
 }
 
@@ -540,13 +545,17 @@ fn tinted(p: &Palette) -> Frame {
 /// when the link was clicked.
 fn notice(ui: &mut Ui, text: &str, link: &str, p: &Palette) -> bool {
     const GAP: f32 = 8.0;
-    let link = RichText::new(link).font(theme::font(13.0)).color(p.ink).underline();
-    let link_width = ui.fonts_mut(|f| f.layout_no_wrap(link.text().into(), theme::font(13.0), p.ink).size().x);
+    let link = RichText::new(link).font(theme::font(theme::M)).color(p.ink).underline();
+    let link_width = ui.fonts_mut(|f| f.layout_no_wrap(link.text().into(), theme::font(theme::M), p.ink).size().x);
     let around = 2.0 * 11.0 + 15.0 + 2.0 * GAP + link_width;
     let mut job = LayoutJob::default();
     job.wrap.max_width = (ui.available_width() - around).max(80.0);
     let line_height = Some(20.0);
-    job.append(text, 0.0, TextFormat { font_id: theme::font(13.0), color: p.ink, line_height, ..Default::default() });
+    job.append(
+        text,
+        0.0,
+        TextFormat { font_id: theme::font(theme::M), color: p.ink, line_height, ..Default::default() },
+    );
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -584,8 +593,8 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
     let focused = ui.ctx().memory(|m| m.has_focus(composer_id()));
     Frame::new()
         .fill(p.raised)
-        .stroke(Stroke::new(1.0, if focused { p.faint } else { p.hair }))
-        .corner_radius(CornerRadius::same(16))
+        .stroke(Stroke::new(1.0, if focused { p.edge } else { p.hair }))
+        .corner_radius(CornerRadius::same(theme::RADIUS_XL))
         .inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 8 })
         .shadow(egui::Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(9) })
         .show(ui, |ui| {
@@ -598,7 +607,7 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
                     let edit = TextEdit::multiline(draft)
                         .id(composer_id())
                         .hint_text(hint)
-                        .font(theme::font(14.5))
+                        .font(theme::font(theme::L))
                         .text_color(p.ink)
                         .frame(Frame::new())
                         .margin(Margin { left: 0, right: 6, top: 4, bottom: 14 })
@@ -636,7 +645,7 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
     };
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new(hint).font(theme::font(11.5)).color(p.faint));
+        ui.label(RichText::new(hint).font(theme::font(theme::S)).color(p.faint));
     });
     if busy && ui.input(|i| i.key_pressed(Key::Escape)) {
         actions.push(Action::Stop);
@@ -653,7 +662,7 @@ fn send_button(ui: &mut Ui, stop: bool, faded: bool, p: &Palette) -> bool {
     } else {
         1.0
     };
-    ui.painter().rect_filled(rect, 9.0, p.ink.gamma_multiply(alpha));
+    ui.painter().rect_filled(rect, theme::RADIUS_M, p.ink.gamma_multiply(alpha));
     if stop {
         ui.painter().rect_filled(Rect::from_center_size(rect.center(), egui::vec2(8.0, 8.0)), 1.5, p.bg);
     } else {
@@ -695,14 +704,14 @@ fn model_chip(ui: &mut Ui, chat: &Chat, models: &ModelList, busy: bool, actions:
     let model = chat.model();
     let effort = chat.effort();
     let name = models::label(&model);
-    let name_g = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font(12.5), p.ink));
-    let effort_g = ui.fonts_mut(|f| f.layout_no_wrap(effort_label(&effort), theme::font(12.5), p.muted));
+    let name_g = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font(theme::S), p.ink));
+    let effort_g = ui.fonts_mut(|f| f.layout_no_wrap(effort_label(&effort), theme::font(theme::S), p.muted));
     let logo = icons::model(&model, 14.0, p.ink);
     let w = 9.0 + logo.as_ref().map_or(0.0, |_| 20.0) + name_g.size().x + 5.0 + effort_g.size().x + 5.0 + 14.0 + 9.0;
     let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 26.0), Sense::click());
     let hot = r.hovered() && !busy;
     if hot {
-        ui.painter().rect_filled(rect, 7.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let mut x = rect.left() + 9.0;
@@ -734,7 +743,7 @@ pub fn popup_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.raised)
         .stroke(Stroke::new(1.0, p.hair))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(theme::RADIUS_L))
         .inner_margin(Margin::same(6))
         .shadow(egui::Shadow {
             offset: [0, 8],
@@ -750,9 +759,9 @@ pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Resp
     let p = theme::pal(ui);
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
     if r.hovered() || on {
-        ui.painter().rect_filled(rect, 6.0, p.hover);
+        ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
     }
-    let font = if on { theme::font_semibold(13.0) } else { theme::font(13.0) };
+    let font = if on { theme::font_semibold(theme::M) } else { theme::font(theme::M) };
     let g = ui.fonts_mut(|f| f.layout_job(line(text, font, color, rect.width() - 40.0)));
     let y = rect.center().y - g.size().y / 2.0;
     ui.painter().galley(egui::pos2(rect.left() + 10.0, y), g, color);
@@ -769,7 +778,7 @@ pub fn menu_row(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Resp
 /// Equal parts side by side on a tint, the chosen one raised (`.seg`); the value clicked, if any.
 pub fn segmented<'a>(ui: &mut Ui, value: &str, choices: &[(&'a str, String)], p: &Palette) -> Option<&'a str> {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
-    ui.painter().rect_filled(rect, 8.0, p.hover);
+    ui.painter().rect_filled(rect, theme::RADIUS_M, p.hover);
     let inner = rect.shrink(2.0);
     let widths = cell_widths(ui, choices, inner.width());
     let mut picked = None;
@@ -781,11 +790,15 @@ pub fn segmented<'a>(ui: &mut Ui, value: &str, choices: &[(&'a str, String)], p:
         let r = ui.interact(cell, Id::unique(("seg", choices[0].0, i)), Sense::click());
         let on = *v == value;
         if on {
-            ui.painter().rect_filled(cell.translate(egui::vec2(0.0, 1.0)), 6.0, Color32::from_black_alpha(46));
-            ui.painter().rect_filled(cell, 6.0, p.raised);
+            ui.painter().rect_filled(
+                cell.translate(egui::vec2(0.0, 1.0)),
+                theme::RADIUS_S,
+                Color32::from_black_alpha(46),
+            );
+            ui.painter().rect_filled(cell, theme::RADIUS_S, p.raised);
         }
         let color = if on || r.hovered() { p.ink } else { p.muted };
-        ui.painter().text(cell.center(), egui::Align2::CENTER_CENTER, text, theme::font(12.5), color);
+        ui.painter().text(cell.center(), egui::Align2::CENTER_CENTER, text, theme::font(theme::S), color);
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -801,7 +814,9 @@ pub fn segmented<'a>(ui: &mut Ui, value: &str, choices: &[(&'a str, String)], p:
 fn cell_widths(ui: &Ui, choices: &[(&str, String)], width: f32) -> Vec<f32> {
     let text: Vec<f32> = choices
         .iter()
-        .map(|(_, t)| ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), theme::font(12.5), Color32::WHITE).size().x) + 14.0)
+        .map(|(_, t)| {
+            ui.fonts_mut(|f| f.layout_no_wrap(t.clone(), theme::font(theme::S), Color32::WHITE).size().x) + 14.0
+        })
         .collect();
     let room = width - 2.0 * (choices.len() as f32 - 1.0);
     let sum: f32 = text.iter().sum();
@@ -828,14 +843,14 @@ fn models_panel(
     Frame::new()
         .fill(p.bg)
         .stroke(Stroke::new(1.0, p.hair))
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(CornerRadius::same(theme::RADIUS_S))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 16.0;
             let r = ui.add(
                 TextEdit::singleline(&mut find)
                     .hint_text(RichText::new("Search models").color(p.faint))
-                    .font(theme::font(13.0))
+                    .font(theme::font(theme::M))
                     .frame(Frame::new())
                     .margin(Margin::ZERO)
                     .desired_width(f32::INFINITY),
@@ -856,7 +871,7 @@ fn models_panel(
     let note = |ui: &mut Ui, text: &str, color: Color32| {
         ui.horizontal(|ui| {
             ui.add_space(10.0);
-            ui.add(egui::Label::new(RichText::new(text).font(theme::font(12.0)).color(color)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).font(theme::font(theme::S)).color(color)).wrap());
         });
         ui.add_space(2.0);
     };
@@ -881,11 +896,11 @@ fn models_panel(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new("Reasoning effort").font(theme::font(11.5)).color(p.faint));
+        ui.label(RichText::new("Reasoning effort").font(theme::font(theme::S)).color(p.faint));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(6.0);
             let r = ui.add(
-                egui::Label::new(RichText::new("Refresh the list").font(theme::font(11.5)).color(p.faint))
+                egui::Label::new(RichText::new("Refresh the list").font(theme::font(theme::S)).color(p.faint))
                     .sense(Sense::click()),
             );
             if r.clicked() {
