@@ -18,6 +18,11 @@ pub struct Responses;
 /// connections rejects an ID minted on another connection.
 const UNSENT_ID: &[&str] = &["message", "reasoning", "function_call"];
 
+/// The models that take the native reasoning mode `persistent`.
+pub const PERSISTENT_MODELS: &[&str] = &["gpt-6.3-astra"];
+/// The deadline and clock items of that mode. Only a request in the mode replays them.
+const TIMING: &[&str] = &["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"];
+
 fn ty(v: &Value) -> &str {
     v.get("type").and_then(Value::as_str).unwrap_or("")
 }
@@ -59,17 +64,36 @@ impl Responses {
     pub fn body(&self, req: &Request, plan: bool) -> Map<String, Value> {
         let cfg = req.cfg;
         let effort = cfg.get("reasoning_effort").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!("medium"));
+        let persistent = effort == "persistent";
+        let mut items = sendable(&imagefiles::outgoing(req.items, self.name(), req.home));
+        let mut tools = req.tools.to_vec();
+        // A separate summary request must not start its own clock. The task replays its original cutoff.
+        let mut reasoning = match (persistent, req.compacting) {
+            (false, _) => Some(json!({"effort": effort})),
+            (true, true) => None,
+            (true, false) => Some(json!({"experimental": {"persistent": {"deadline": "24h"}}})),
+        };
+        if !persistent {
+            items.retain(|it| !TIMING.contains(&ty(it)));
+        } else if !req.compacting {
+            tools.push(json!({"type": "clock"}));
+        }
+        if let Some(r) = reasoning.as_mut().filter(|_| truthy(cfg.get("reasoning_summary"))) {
+            r["summary"] = cfg["reasoning_summary"].clone();
+        }
         let mut body = Map::new();
         let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
         body.insert("model".into(), json!(deployment(model, cfg.get("accounts"))));
         body.insert("instructions".into(), json!(req.prompt));
-        body.insert("input".into(), Value::Array(sendable(&imagefiles::outgoing(req.items, self.name(), req.home))));
-        body.insert("tools".into(), Value::Array(req.tools.to_vec()));
+        body.insert("input".into(), Value::Array(items));
+        body.insert("tools".into(), Value::Array(tools));
         body.insert(
             "parallel_tool_calls".into(),
             json!(cfg.get("parallel_tool_calls").map(|v| truthy(Some(v))).unwrap_or(true)),
         );
-        body.insert("reasoning".into(), json!({"effort": effort}));
+        if let Some(r) = reasoning {
+            body.insert("reasoning".into(), r);
+        }
         body.insert("store".into(), json!(false));
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
         // a ChatGPT sign-in requires streaming
@@ -77,9 +101,6 @@ impl Responses {
         body.insert("stream".into(), json!(stream));
         if let Some(tier) = cfg.get("service_tier").filter(|v| !v.is_null()) {
             body.insert("service_tier".into(), tier.clone());
-        }
-        if truthy(cfg.get("reasoning_summary")) {
-            body["reasoning"]["summary"] = cfg["reasoning_summary"].clone();
         }
         if cfg.get("prompt_cache_key").map(|v| truthy(Some(v))).unwrap_or(true) {
             body.insert("prompt_cache_key".into(), json!(req.session_id));

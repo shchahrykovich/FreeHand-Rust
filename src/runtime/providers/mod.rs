@@ -98,6 +98,8 @@ pub struct Request<'a> {
     pub no_stream_options: &'a mut bool,
     /// anthropic: the request to repeat when the cache is to be kept warm.
     pub cache: &'a mut PromptCache,
+    /// The summary request of compaction.
+    pub compacting: bool,
 }
 
 /// The last request whose prompt the service cached, exactly as it was sent: the transcript can change after the call,

@@ -69,6 +69,7 @@ pub const NON_RETRYABLE_CODES: &[&str] = &[
     "model_not_found",
     "content_policy_violation",
     "invalid_prompt",
+    "reasoning_deadline_exceeded",
 ];
 pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
 
@@ -141,7 +142,7 @@ pub fn default_config() -> Map<String, Value> {
             "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
             "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider \
                 routes every turn of the session to the same prompt cache",
-            "reasoning_effort": "low | medium | high: reasoning effort of every model call",
+            "reasoning_effort": "reasoning effort or persistent on supported Responses models",
             "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = \
                 none",
             "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
@@ -586,6 +587,8 @@ pub struct Agent {
     cache: PromptCache,
     /// Whether the current turn has a person watching; a session can move between an interface and a script.
     interactive: bool,
+    /// The one address that offers `persistent`: OpenAI's own. A test puts its fake server here.
+    pub persistent_base: String,
 }
 
 /// What a command's wait ended with.
@@ -696,6 +699,31 @@ pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
     auth::Store::default().has_login()
 }
 
+/// Whether this config's calls can use the native reasoning mode `persistent`. The model name alone does not establish
+/// hosted clock support on a gateway or a ChatGPT plan.
+pub fn supports_persistent(cfg: &Map<String, Value>) -> bool {
+    supports_persistent_at(cfg, providers::defaults(providers::RESPONSES).0)
+}
+
+fn supports_persistent_at(cfg: &Map<String, Value>, native_base: &str) -> bool {
+    let text = |k: &str| cfg.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    text("provider").unwrap_or(providers::RESPONSES) == providers::RESPONSES
+        && text("model").is_some_and(|m| providers::responses::PERSISTENT_MODELS.contains(&m))
+        && !truthy(cfg.get("gateway"))
+        && text("api_base").unwrap_or(native_base).trim_end_matches('/') == native_base
+        && ["auto", "api_key"].contains(&text("auth").unwrap_or("auto"))
+        && !plan_signs(cfg)
+}
+
+/// The cutoff of a Persistent task, as the service last set it.
+fn latest_deadline(items: &[Value]) -> Option<Value> {
+    let is_deadline = |it: &&Value| it.get("type").and_then(Value::as_str) == Some("reasoning_deadline");
+    items.iter().rev().filter(is_deadline).find(|it| truthy(it.get("deadline"))).cloned()
+}
+
+const PERSISTENT_UNAVAILABLE: &str = "Persistent requires a supported model and an OpenAI Responses API key.";
+const DEADLINE_EXPIRED: &str = "The Persistent reasoning deadline expired.";
+
 struct CallHooks<'a> {
     trace: &'a mut Trace,
     observer: &'a mut Option<Observer>,
@@ -805,6 +833,7 @@ impl Agent {
             no_stream_options: false,
             cache: PromptCache::default(),
             interactive: true,
+            persistent_base: providers::defaults(providers::RESPONSES).0.into(),
         })
     }
 
@@ -1366,6 +1395,7 @@ each got an error result. Re-run them if still needed."
                     request_ends: &mut summary_ends,
                     no_stream_options,
                     cache,
+                    compacting: true,
                 },
                 None => Request {
                     cfg,
@@ -1377,6 +1407,7 @@ each got an error result. Re-run them if still needed."
                     request_ends,
                     no_stream_options,
                     cache,
+                    compacting: false,
                 },
             };
             provider.send(&mut request, token, kind, &mut hooks)
@@ -1579,7 +1610,17 @@ because waiting does not start a server"),
         }
     }
 
+    /// Whether this session asks for the native reasoning mode `persistent`.
+    fn persistent(&self) -> bool {
+        self.cfg.get("reasoning_effort").and_then(Value::as_str) == Some("persistent")
+    }
+
     pub fn call_model(&mut self) -> Result<Value, CallFail> {
+        let persistent = self.persistent();
+        let unavailable = || CallFail::Model(ModelError::new(0, PERSISTENT_UNAVAILABLE));
+        if persistent && !supports_persistent_at(&self.cfg, &self.persistent_base) {
+            return Err(unavailable());
+        }
         let (mut force_refresh, mut refreshed) = (false, false);
         let (mut unreadable, mut retries, mut connection_retries) = (0u32, 0u32, 0u32);
         let limit = self.retry_limit("stream_max_retries");
@@ -1612,6 +1653,9 @@ because waiting does not start a server"),
                     continue;
                 }
             };
+            if persistent && kind != "api_key" {
+                return Err(unavailable());
+            }
             force_refresh = false;
             self.meta.insert("auth".into(), json!(kind));
             let reason: String;
@@ -1991,6 +2035,8 @@ because waiting does not start a server"),
         }
         let mut replacement = vec![self.provider.user(&[json!({"type": "input_text",
             "text": format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX)})])];
+        let deadline = latest_deadline(&original).filter(|d| self.persistent() && !kept.contains(d));
+        replacement.extend(deadline);
         replacement.extend(kept);
         if summary.is_empty()
             || compaction::estimate(&Value::Array(replacement.clone()))
@@ -2482,6 +2528,8 @@ because waiting does not start a server"),
                 self.load_prompt();
             }
         }
+        let persistent = self.persistent();
+        let mut deadline = if persistent && !interactive { latest_deadline(&self.items) } else { None };
         let start_turn = ival(&self.meta, "turn");
         let mut empty_replies = 0;
         let mut progress = if self.cfg.get("progress_updates") == Some(&json!(true)) {
@@ -2505,6 +2553,12 @@ because waiting does not start a server"),
             }
             self.check_cancel()?;
             self.load_transcript_if_edited("before the call");
+            if deadline.is_some() && latest_deadline(&self.items) != deadline {
+                return Ok((
+                    "error".into(),
+                    "The edited transcript changed the Persistent deadline. Restore it to continue.".into(),
+                ));
+            }
             // Older histories and offline edits may still refer to local files. Freeze them before the first send.
             if let Some(items) = self.frozen_images() {
                 self.items = items;
@@ -2552,6 +2606,17 @@ because waiting does not start a server"),
                     static IMG: OnceLock<Regex> = OnceLock::new();
                     static REASONING: OnceLock<Regex> = OnceLock::new();
                     static CONTEXT: OnceLock<Regex> = OnceLock::new();
+                    static PERSISTENT: OnceLock<Regex> = OnceLock::new();
+                    if persistent && exc.code.as_deref() == Some("reasoning_deadline_exceeded") {
+                        return Ok(("error".into(), DEADLINE_EXPIRED.into()));
+                    }
+                    if persistent
+                        && [200, 400, 422].contains(&exc.status)
+                        && regex(&PERSISTENT, r"(?i)persistent|clock|reasoning_deadline").is_match(&exc.body)
+                    {
+                        let text = format!("Persistent reasoning was rejected: {}", self.failure_text(&exc));
+                        return Ok(("error".into(), text));
+                    }
                     // An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                     if exc.status == 400 && regex(&EFFORT, r"(?i)\beffort\b|\breasoning_effort\b").is_match(&exc.body) {
                         return Ok(("error".into(), self.failure_text(&exc)));
@@ -2680,7 +2745,11 @@ because waiting does not start a server"),
                 self.save_meta();
                 return Ok(("stopped_refusal".into(), refused));
             }
-            let keep = self.cfg.get("keep_reasoning_items").map(|v| truthy(Some(v))).unwrap_or(true);
+            let cut_by = resp.get("incomplete_details").and_then(|d| d.get("reason")).and_then(Value::as_str);
+            if persistent && cut_by == Some("reasoning_deadline_exceeded") {
+                return Ok(("error".into(), DEADLINE_EXPIRED.into()));
+            }
+            let keep = persistent || self.cfg.get("keep_reasoning_items").map(|v| truthy(Some(v))).unwrap_or(true);
             let (new_items, calls, reply) = self.provider.digest(&resp, keep);
             let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
             if truthy(resp.get("input_transformations")) {
@@ -2688,14 +2757,29 @@ because waiting does not start a server"),
                 self.journal("input_transformations", json!({"entries": resp["input_transformations"]}));
             }
             let transformations = resp.get("input_transformations").and_then(Value::as_array).cloned();
+            if persistent {
+                deadline = latest_deadline(&new_items).or(deadline);
+                if deadline.is_none() {
+                    return Ok((
+                        "error".into(),
+                        "No Persistent deadline returned. Check whether this connection supports it.".into(),
+                    ));
+                }
+            }
+            let new_reasoning: Vec<String> = new_items
+                .iter()
+                .filter(|it| it.get("type").and_then(Value::as_str) == Some("reasoning"))
+                .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
             if calls.is_empty() && reply.trim().is_empty() && !incomplete {
                 // A completed request can still contain no answer. Retry without adding empty assistant turns.
                 empty_replies += 1;
-                self.items
-                    .extend(new_items.into_iter().filter(|it| it.get("role").and_then(Value::as_str) == Some("user")));
+                let is_user = |it: &Value| it.get("role").and_then(Value::as_str) == Some("user");
+                self.items.extend(new_items.into_iter().filter(|it| persistent || is_user(it)));
                 if let Some(entries) = &transformations {
-                    // No new reasoning was kept, but the retry must honor input removals.
-                    self.provider.prune_transformations(&mut self.items, entries, &[]);
+                    // The retry must honor input removals, but not drop what this response added.
+                    let added: &[String] = if persistent { &new_reasoning } else { &[] };
+                    self.provider.prune_transformations(&mut self.items, entries, added);
                 }
                 self.save_transcript(true)?;
                 self.save_meta();
@@ -2723,11 +2807,6 @@ because waiting does not start a server"),
             if let Some(p) = progress.as_mut() {
                 p.observe(&reply);
             }
-            let new_reasoning: Vec<String> = new_items
-                .iter()
-                .filter(|it| it.get("type").and_then(Value::as_str) == Some("reasoning"))
-                .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_string))
-                .collect();
             self.items.extend(new_items);
             if incomplete {
                 self.notes.push(format!(

@@ -68,8 +68,9 @@ pub struct Cli {
     /// model for this session
     #[arg(long)]
     pub model: Option<String>,
-    /// reasoning effort for this session (none: thinking off)
-    #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh", "max"])]
+    /// reasoning effort for this session (none: thinking off; persistent: up to 24h, potentially higher cost, on
+    /// supported models only)
+    #[arg(long, value_parser = ["none", "low", "medium", "high", "xhigh", "max", "persistent"])]
     pub effort: Option<String>,
     /// the model API: OpenAI Responses (default), Anthropic, or OpenAI-compatible Chat Completions (--api-base)
     #[arg(long, value_parser = [RESPONSES, ANTHROPIC, CHAT])]
@@ -294,6 +295,15 @@ pub fn main(argv: Vec<String>) -> i32 {
 --model <model id> --api-key-env OPENROUTER_API_KEY)."
         );
         return 2;
+    }
+    if args.effort.as_deref() == Some("persistent") && !args.cont && args.resume.is_none() {
+        let probe = session::new_config(&cwd, false, &overrides);
+        let offered = session::model_efforts(&probe);
+        if !offered.contains(&"persistent") {
+            let model = probe.get("model").and_then(Value::as_str).unwrap_or("");
+            eprintln!("{model} takes the reasoning effort {}.", offered.join(", "));
+            return 2;
+        }
     }
     if let Some(task) = args.task.clone() {
         return run_print(&task, &cwd, overrides, args.json, args.cont, args.resume.clone());

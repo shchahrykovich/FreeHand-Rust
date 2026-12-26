@@ -852,6 +852,7 @@ mod tests {
             request_ends: &mut ends,
             no_stream_options: &mut nso,
             cache: &mut Default::default(),
+            compacting: false,
         };
         let sent = Anthropic::params(&req)["messages"].as_array().unwrap().clone();
         let sizes: Vec<usize> = sent.iter().map(|m| m["content"].as_array().unwrap().len()).collect();
@@ -893,6 +894,7 @@ mod tests {
             request_ends: &mut ends,
             no_stream_options: &mut nso,
             cache: &mut Default::default(),
+            compacting: false,
         };
         let p = Anthropic::params(&req);
         assert_eq!(p["messages"][1]["role"], "user");

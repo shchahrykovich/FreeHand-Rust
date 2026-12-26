@@ -9,7 +9,7 @@ use crate::cli::record_message;
 use crate::conversation::Conversation;
 use crate::questions::Questions;
 use crate::render;
-use crate::runtime::agent::{Agent, Shared, TurnError};
+use crate::runtime::agent::{default_config, Agent, Shared, TurnError};
 use crate::runtime::providers::RESPONSES;
 use crate::session;
 use crate::util;
@@ -17,8 +17,6 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
-
-pub const EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
 /// Called from the worker thread when there is something new, e.g. to ask the window to repaint.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -66,11 +64,17 @@ pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), St
     Ok(())
 }
 
+fn offered(cfg: &Map<String, Value>, level: &str) -> Result<(), String> {
+    let efforts = session::model_efforts(cfg);
+    if efforts.contains(&level) {
+        return Ok(());
+    }
+    Err(format!("Choose one of: {}.", efforts.join(", ")))
+}
+
 /// Set a session's reasoning effort, and the default of new sessions.
 pub fn set_effort(agent: &mut Agent, dir: &Path, level: &str) -> Result<(), String> {
-    if !EFFORTS.contains(&level) {
-        return Err(format!("Choose one of: {}.", EFFORTS.join(", ")));
-    }
+    offered(&agent.cfg, level)?;
     agent.cfg.insert("reasoning_effort".into(), json!(level));
     save_config(agent, dir, &["reasoning_effort"]);
     let _ = session::save_setting("reasoning_effort", json!(level));
@@ -383,15 +387,18 @@ impl Chat {
             (_, None) => {
                 self.overrides.insert("model".into(), json!(model));
                 self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+                if self.effort() == "persistent" && !session::model_efforts(&self.cfg).contains(&"persistent") {
+                    // chosen for the model before this one
+                    self.overrides.insert("reasoning_effort".into(), default_config()["reasoning_effort"].clone());
+                    self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+                }
             }
         }
         Ok(())
     }
 
     pub fn set_effort(&mut self, level: &str) -> Result<(), String> {
-        if !EFFORTS.contains(&level) {
-            return Err(format!("Choose one of: {}.", EFFORTS.join(", ")));
-        }
+        offered(&self.cfg, level)?;
         match (self.agent.as_mut(), &self.dir) {
             (Some(agent), Some(dir)) => {
                 set_effort(agent, dir, level)?;

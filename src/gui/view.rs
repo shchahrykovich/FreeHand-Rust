@@ -6,8 +6,9 @@ use super::md;
 use super::models;
 use super::questions;
 use super::theme::{self, Palette};
-use crate::chat::{Chat, EFFORTS};
+use crate::chat::Chat;
 use crate::conversation::{Entry, Step, Work};
+use crate::session::{self, EFFORTS};
 use eframe::egui;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
@@ -678,10 +679,10 @@ fn effort_label(e: &str) -> String {
 }
 
 /// The efforts the bar offers: the page's levels for a model it knows nothing about (app.js `effortsFor`), and the
-/// effort in use when it is not one of them, in its place among all levels.
-fn offered_efforts(effort: &str) -> Vec<&'static str> {
-    const OFFERED: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-    EFFORTS.iter().copied().filter(|e| OFFERED.contains(e) || *e == effort).collect()
+/// effort in use when it is not one of them, in its place among all levels. *all* is what the session can use.
+fn offered_efforts(effort: &str, all: &[&'static str]) -> Vec<&'static str> {
+    let unused = |e: &str| (e == "none" || (e == "persistent" && !all.contains(&e))) && e != effort;
+    EFFORTS.iter().copied().chain(["persistent"]).filter(|e| !unused(e)).collect()
 }
 
 /// A popup menu under or over *r*. Not justified: egui would spread a wrapped line's words to both edges.
@@ -726,7 +727,7 @@ fn model_chip(ui: &mut Ui, chat: &Chat, models: &ModelList, busy: bool, actions:
         .align(egui::RectAlign::TOP_END)
         .gap(6.0)
         .width(340.0)
-        .show(|ui| models_panel(ui, &model, &effort, models, actions, p));
+        .show(|ui| models_panel(ui, &model, &effort, &session::model_efforts(&chat.cfg), models, actions, p));
 }
 
 pub fn popup_frame(p: &Palette) -> Frame {
@@ -813,7 +814,15 @@ fn cell_widths(ui: &Ui, choices: &[(&str, String)], width: f32) -> Vec<f32> {
 }
 
 /// The models panel (`.pop.models`): a search, the models, the effort.
-fn models_panel(ui: &mut Ui, model: &str, effort: &str, models: &ModelList, out: &mut Vec<Action>, p: &Palette) {
+fn models_panel(
+    ui: &mut Ui,
+    model: &str,
+    effort: &str,
+    efforts: &[&'static str],
+    models: &ModelList,
+    out: &mut Vec<Action>,
+    p: &Palette,
+) {
     let find_id = Id::unique("model-find");
     let mut find = ui.ctx().data(|d| d.get_temp::<String>(find_id).unwrap_or_default());
     Frame::new()
@@ -885,9 +894,14 @@ fn models_panel(ui: &mut Ui, model: &str, effort: &str, models: &ModelList, out:
         });
     });
     ui.add_space(6.0);
-    let choices: Vec<(&str, String)> = offered_efforts(effort).into_iter().map(|e| (e, effort_label(e))).collect();
+    let offered = offered_efforts(effort, efforts);
+    let choices: Vec<(&str, String)> = offered.iter().map(|e| (*e, effort_label(e))).collect();
     if let Some(level) = segmented(ui, effort, &choices, p) {
         out.push(Action::Effort(level.to_string()));
+    }
+    if offered.contains(&"persistent") {
+        ui.add_space(6.0);
+        note(ui, "Persistent can run for up to 24 hours and may cost more.", p.faint);
     }
     ui.add_space(2.0);
     ui.ctx().data_mut(|d| d.insert_temp(find_id, find));
@@ -902,9 +916,13 @@ mod tests {
         assert_eq!(effort_label("none"), "Off");
         assert_eq!(effort_label("xhigh"), "Extra high");
         assert_eq!(effort_label("medium"), "Medium");
-        assert_eq!(offered_efforts("high"), ["low", "medium", "high", "xhigh", "max"]);
+        let levels = ["low", "medium", "high", "xhigh", "max"];
+        assert_eq!(offered_efforts("high", EFFORTS), levels);
         // an effort set elsewhere stays in the bar, in its place among the levels
-        assert_eq!(offered_efforts("none"), ["none", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(offered_efforts("none", EFFORTS), ["none", "low", "medium", "high", "xhigh", "max"]);
+        let native = [EFFORTS, &["persistent"]].concat();
+        assert_eq!(offered_efforts("high", &native), [&levels[..], &["persistent"]].concat());
+        assert_eq!(offered_efforts("persistent", EFFORTS).last(), Some(&"persistent"));
     }
 
     /// What *add* paints in a column of *width* points on a screen of the same width.
@@ -1006,7 +1024,7 @@ mod tests {
         let (mut actions, mut closed) = (vec![], false);
         let mut out = ctx.run_ui(input, |ui| {
             let r = ui.scope_builder(egui::UiBuilder::new().closable(), |ui| {
-                models_panel(ui, "first-model", "high", &models, &mut actions, &p)
+                models_panel(ui, "first-model", "high", EFFORTS, &models, &mut actions, &p)
             });
             closed = r.response.should_close();
         });
@@ -1017,6 +1035,23 @@ mod tests {
         });
         rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
         (actions, closed, rows)
+    }
+
+    #[test]
+    fn the_models_panel_warns_about_persistent_where_it_is_offered() {
+        let p = theme::palette(true);
+        let warns = |efforts: &[&'static str]| {
+            let shapes = painted(340.0, |ui| {
+                models_panel(ui, "gpt-6.3-astra", "high", efforts, &ModelList::default(), &mut vec![], &p)
+            });
+            let text = |s: &egui::Shape, start: &str| matches!(s, egui::Shape::Text(t) if t.galley.text() == start);
+            let label = shapes.iter().any(|s| text(s, "Persistent"));
+            let note = "Persistent can run for up to 24 hours and may cost more.";
+            assert_eq!(label, shapes.iter().any(|s| text(s, note)));
+            label
+        };
+        assert!(!warns(EFFORTS));
+        assert!(warns(&[EFFORTS, &["persistent"]].concat()));
     }
 
     #[test]

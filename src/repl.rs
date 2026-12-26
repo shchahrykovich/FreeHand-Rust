@@ -20,7 +20,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/rename", "give this session a title"),
     ("/status", "model, credentials, context and cost of this session"),
     ("/model", "switch the model: pick from a list, or /model NAME"),
-    ("/effort", "reasoning effort: none, low, medium, high, xhigh or max"),
+    ("/effort", "reasoning effort: none, low, medium, high, xhigh, max, or persistent on supported models"),
     ("/usage", "this session's tokens and cost"),
     ("/thinking", "show the model's reasoning summaries: off, titles or full"),
     ("/context", "open the model's editable transcript in $EDITOR"),

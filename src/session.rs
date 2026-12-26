@@ -6,7 +6,7 @@
 
 use crate::pyjson;
 use crate::render::{edit_note, viewed_note};
-use crate::runtime::agent::{default_config, plan_signs, Agent};
+use crate::runtime::agent::{default_config, plan_signs, supports_persistent, Agent};
 use crate::runtime::auth;
 use crate::runtime::imagefiles;
 use crate::runtime::pricing::base_model;
@@ -750,6 +750,15 @@ pub fn context_window(model: &str) -> Option<i64> {
         .or_else(|| known_context_window(&bm.to_lowercase()))
 }
 
+/// The levels of fixed effort. The port has no list per model (see PORTING.md): the service refuses a wrong one.
+pub const EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// The reasoning efforts that can be chosen with this config: the levels, and `persistent` where it is offered.
+pub fn model_efforts(config: &Map<String, Value>) -> Vec<&'static str> {
+    let native = supports_persistent(config).then_some("persistent");
+    EFFORTS.iter().copied().chain(native).collect()
+}
+
 /// Only explicitly configured per-model options override connection defaults.
 pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
     let options = config.get("model_options").and_then(Value::as_object).filter(|o| !o.is_empty());
@@ -781,6 +790,16 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
             if !truthy(changed.get("context_window")) {
                 changed.insert("context_window".into(), json!(context_window(model)));
             }
+        }
+    }
+    // A deliberate model switch leaves Persistent for the default effort when the new model does not take it.
+    // Reopening the same configuration must not silently downgrade it.
+    let effort = changed.get("reasoning_effort").or_else(|| config.get("reasoning_effort"));
+    if effort == Some(&json!("persistent")) && config.get("model") != Some(&json!(model)) {
+        let mut next = config.clone();
+        next.insert("model".into(), json!(model));
+        if !supports_persistent(&next) {
+            changed.insert("reasoning_effort".into(), default_config()["reasoning_effort"].clone());
         }
     }
     changed
