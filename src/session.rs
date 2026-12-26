@@ -695,7 +695,10 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Option<String> {
     if (mode == "auto" || mode == "api_key") && providers::api_key(&env).is_some() {
         return None;
     }
+    // A custom setting is what the person wrote, not surely a variable's name: only the documented names are shown.
+    let hint = |own: &str| if env == own { env.clone() } else { "the configured key variable".into() };
     if name == ANTHROPIC {
+        let env = hint("ANTHROPIC_API_KEY");
         return Some(format!(
             "No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n(Claude subscriptions \
                 cannot \
@@ -705,6 +708,7 @@ be used; Claude models need an API key.)"
     if mode == "chatgpt" {
         return Some("Not signed in with ChatGPT. Run `freehand login`.".into());
     }
+    let env = hint("OPENAI_API_KEY");
     Some(format!(
         "Not signed in. One of these sets Freehand up:\n  freehand login             sign in with ChatGPT (uses your \
             Plus \
@@ -1069,11 +1073,13 @@ pub fn all_sessions() -> Vec<Info> {
     found
 }
 
+pub fn matching_sessions(prefix: &str) -> Vec<PathBuf> {
+    let named = |d: &PathBuf| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix));
+    session_dirs().into_iter().filter(named).collect()
+}
+
 pub fn find(prefix: &str) -> Option<PathBuf> {
-    let matches: Vec<PathBuf> = session_dirs()
-        .into_iter()
-        .filter(|d| d.file_name().map(|n| n.to_string_lossy().starts_with(prefix)).unwrap_or(false))
-        .collect();
+    let matches = matching_sessions(prefix);
     if matches.len() == 1 {
         matches.into_iter().next()
     } else {

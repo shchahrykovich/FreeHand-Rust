@@ -257,9 +257,9 @@ pub fn main(argv: Vec<String>) -> i32 {
         );
         return 2;
     }
+    let json_run = args.task.is_some() && args.json && args.command.is_none();
     if let Err(e) = session::read_settings() {
-        eprintln!("{e}"); // going on would mean the defaults, and writing over the file
-        return 2;
+        return startup_error(&e, "invalid_settings", json_run); // going on: the defaults, written over the file
     }
     if let Some(cmd) = args.command.take() {
         return match cmd {
@@ -290,25 +290,33 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     }
     if args.provider.as_deref() == Some(CHAT) && !(args.api_base.is_some() && args.model.is_some()) {
-        eprintln!(
-            "--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 \
---model <model id> --api-key-env OPENROUTER_API_KEY)."
-        );
-        return 2;
+        let problem = "--provider openai-chat needs --api-base and --model (for example --api-base \
+            https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).";
+        return startup_error(problem, "invalid_request", json_run);
     }
     if args.effort.as_deref() == Some("persistent") && !args.cont && args.resume.is_none() {
         let probe = session::new_config(&cwd, false, &overrides);
         let offered = session::model_efforts(&probe);
         if !offered.contains(&"persistent") {
             let model = probe.get("model").and_then(Value::as_str).unwrap_or("");
-            eprintln!("{model} takes the reasoning effort {}.", offered.join(", "));
-            return 2;
+            let problem = format!("{model} takes the reasoning effort {}.", offered.join(", "));
+            return startup_error(&problem, "invalid_request", json_run);
         }
     }
     if let Some(task) = args.task.clone() {
         return run_print(&task, &cwd, overrides, &args);
     }
     crate::repl::run_interactive(&cwd, &args, overrides)
+}
+
+/// Why a task cannot start, for a person on stderr and with --json as the one result event of the run.
+fn startup_error(problem: &str, code: &str, as_json: bool) -> i32 {
+    eprintln!("{problem}");
+    if as_json {
+        let result = json!({"type": "result", "status": "error", "error_code": code, "summary": problem});
+        println!("{}", crate::pyjson::dumps(&result));
+    }
+    2
 }
 
 /// Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the task is the
@@ -321,18 +329,20 @@ pub fn run_print(task: &str, cwd: &Path, overrides: Map<String, Value>, args: &C
         let _ = std::io::stdin().read_to_string(&mut task);
     }
     if task.trim().is_empty() {
-        eprintln!("No task: give it after -p, or use `-p -` and write it to standard input.");
-        return 2;
+        let problem = "No task: give it after -p, or use `-p -` and write it to standard input.";
+        return startup_error(problem, "empty_task", as_json);
     }
     let mut d: Option<PathBuf> = None;
     match resume {
-        Some(id) if !id.is_empty() => match session::find(id) {
-            Some(found) => d = Some(found),
-            None => {
-                eprintln!("No single session matches '{id}' (see `freehand sessions --all`).");
-                return 2;
+        Some(id) if !id.is_empty() => {
+            let mut matches = session::matching_sessions(id);
+            if matches.len() != 1 {
+                let problem = format!("No single session matches '{id}' (see `freehand sessions --all`).");
+                let code = if matches.is_empty() { "session_not_found" } else { "session_not_unique" };
+                return startup_error(&problem, code, as_json);
             }
-        },
+            d = matches.pop();
+        }
         _ if cont || resume.is_some() => match session::for_cwd(cwd, false).first() {
             Some(s) => d = Some(s.path.clone()),
             None => eprintln!("No earlier session in this directory; starting a new one."),
@@ -386,14 +396,7 @@ pub fn run_print(task: &str, cwd: &Path, overrides: Map<String, Value>, args: &C
                 // before any request: the service would only answer 401
                 let _ = std::fs::remove_dir_all(&d);
                 let _ = std::fs::remove_dir_all(calltrace::trace_dir(&d));
-                eprintln!("{problem}");
-                if as_json {
-                    println!(
-                        "{}",
-                        crate::pyjson::dumps(&json!({"type": "result", "status": "error", "summary": problem}))
-                    );
-                }
-                return 2;
+                return startup_error(&problem, "credentials", as_json);
             }
             let body = format!("{}{}\n", session::context_block(cwd, 40000, trusted), task.trim());
             if let Err(e) = std::fs::write(d.join("task.md"), body) {
@@ -445,6 +448,14 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
         agent.interrupted();
         agent.finish("interrupted", "interrupted by the user");
     };
+    let startup_error = |problem: String, code: &str| {
+        eprintln!("{problem}");
+        if let Some(ev) = &events {
+            ev.lock().unwrap().emit(&json!({"type": "result", "status": "error", "summary": problem,
+                "session": d.to_string_lossy(), "error_code": code}));
+        }
+        (2, String::new())
+    };
     let result: Result<(String, String, i32), TurnError> = match message {
         None => agent.run().map(|rc| {
             let status = agent.meta.get("status").and_then(Value::as_str).unwrap_or("").to_string();
@@ -457,12 +468,7 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             }
             session::apply_run_overrides(&mut agent.cfg, overrides.clone());
             if let Some(problem) = session::credentials_problem(&agent.cfg) {
-                if let Some(ev) = &events {
-                    ev.lock().unwrap().emit(&json!({"type": "result", "status": "error", "summary": problem,
-                        "session": d.to_string_lossy()}));
-                    return (2, String::new());
-                }
-                return (2, problem);
+                return startup_error(problem, "credentials");
             }
             record_message(d, agent.items.len(), text);
             // For a message, submit_with runs `stopped` while it holds the session lock, so the save cannot land in a
@@ -479,8 +485,13 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             if message.is_none() {
                 stopped(&mut agent);
             }
-            return (130, String::new());
+            if events.is_none() {
+                return (130, String::new());
+            }
+            let summary = agent.meta.get("finish_summary").and_then(Value::as_str).unwrap_or("").to_string();
+            ("interrupted".into(), summary, 130)
         }
+        Err(TurnError::SessionBusy(e)) => return startup_error(e, "session_busy"),
         Err(e) => return (1, e.to_string()),
     };
     renderer.lock().unwrap().close_line();

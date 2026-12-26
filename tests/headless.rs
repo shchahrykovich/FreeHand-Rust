@@ -5,9 +5,9 @@ mod common;
 use common::*;
 use freehand::session;
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// A person's machine: a home of its own, a project folder, no keys and no trust.
 struct Machine {
@@ -32,7 +32,7 @@ impl Machine {
         for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"] {
             c.env_remove(key);
         }
-        c.env(KEY_ENV, KEY).stdin(std::process::Stdio::null());
+        c.env(KEY_ENV, KEY).stdin(Stdio::null());
         c
     }
 
@@ -152,4 +152,110 @@ fn a_fork_copies_only_whole_journal_lines() {
     assert!(!copied.contains("written by another turn"));
     let names = std::fs::read_dir(copy.join("log")).unwrap().map(|e| e.unwrap().file_name());
     assert!(!names.into_iter().any(|n| n.to_string_lossy().ends_with(".tmp")));
+}
+
+/// The failure's words on stderr and the code of the only event on stdout.
+fn startup_error(r: &Run) -> String {
+    let events = r.events();
+    assert_eq!((r.code, events.len()), (2, 1), "{} {}", r.out, r.err);
+    let e = &events[0];
+    assert_eq!((&e["type"], &e["status"]), (&json!("result"), &json!("error")));
+    assert_eq!(e["summary"], r.err.trim());
+    let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["type", "status", "error_code", "summary"]);
+    e["error_code"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_task_that_cannot_start_still_has_one_result_with_its_reason() {
+    let m = machine();
+    assert_eq!(startup_error(&m.run(&["-p", "-", "--json"])), "empty_task");
+    assert_eq!(startup_error(&m.run(&["--resume", "nothing", "-p", "hi", "--json"])), "session_not_found");
+    assert_eq!(startup_error(&m.run(&["--fork", "--resume", "nothing", "-p", "hi", "--json"])), "session_not_found");
+    assert_eq!(startup_error(&m.run(&["--provider", "openai-chat", "-p", "hi", "--json"])), "invalid_request");
+    let effort = ["--model", "gpt-6.2-astra", "--effort", "persistent"];
+    assert_eq!(startup_error(&m.run(&[&effort[..], &["-p", "hi", "--json"]].concat())), "invalid_request");
+    assert_eq!(startup_error(&m.run(&["-p", "hi", "--json"])), "credentials");
+    assert!(m.sessions().is_empty(), "nothing is left of a task that did not start");
+
+    let sessions = m.home.join(".freehand/sessions");
+    for name in ["example-1", "example-2"] {
+        std::fs::create_dir_all(sessions.join(name)).unwrap();
+    }
+    assert_eq!(startup_error(&m.run(&["--resume", "example", "-p", "hi", "--json"])), "session_not_unique");
+    assert_eq!(m.sessions().len(), 2, "an ambiguous id starts no new session");
+
+    std::fs::write(m.home.join(".freehand/config.json"), "{broken").unwrap();
+    assert_eq!(startup_error(&m.run(&["-p", "hi", "--json"])), "invalid_settings");
+    let plain = m.run(&["-p", "hi"]);
+    assert_eq!((plain.code, plain.out.as_str()), (2, ""), "without --json only stderr has it");
+}
+
+#[test]
+fn a_missing_key_does_not_echo_the_name_of_a_custom_variable() {
+    let m = machine();
+    let name = "EXAMPLE_UNCONFIGURED_NAME";
+    for (provider, login) in [("anthropic", "freehand login anthropic"), ("openai-responses", "freehand login openai")]
+    {
+        let r = m.run(&["--provider", provider, "--api-key-env", name, "-p", "hi", "--json"]);
+        assert!(!r.err.contains(name) && !r.out.contains(name), "{}", r.err);
+        assert!(r.err.contains(login) && r.err.contains("the configured key variable"), "{}", r.err);
+        assert_eq!(startup_error(&r), "credentials");
+    }
+    let r = m.run(&["--provider", "anthropic", "-p", "hi"]);
+    assert!(r.err.contains("or set ANTHROPIC_API_KEY."), "{}", r.err);
+}
+
+#[test]
+fn a_session_that_cannot_go_on_ends_its_events_with_the_reason() {
+    let (m, fake, original) = after_a_task("must not be asked");
+    let busy = session::locked(&original).unwrap();
+    let args = ["--resume", id(&original), "-p", "must not be sent"];
+    let r = m.run(&[&args[..], &["--json"]].concat());
+    let events = r.events();
+    assert_eq!((r.code, events.len(), &events[0]["type"]), (2, 2, &json!("session")));
+    let summary = events[1]["summary"].as_str().unwrap();
+    assert!(summary.contains("already running") && r.err.contains(summary), "{}", r.err);
+    assert_eq!((&events[1]["error_code"], &events[1]["session"]), (&json!("session_busy"), &events[0]["path"]));
+    let plain = m.run(&args);
+    assert!(plain.code == 2 && plain.out.is_empty() && plain.err.contains("already running"), "{}", plain.err);
+    drop(busy);
+
+    // the session's own service, and no key for it any more
+    let path = original.join("config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["api_base"] = json!("https://api.openai.com/v1");
+    config["api_key_env"] = json!("OPENAI_API_KEY");
+    std::fs::write(&path, config.to_string()).unwrap();
+    let r = m.run(&[&args[..], &["--json"]].concat());
+    let last = r.events().pop().unwrap();
+    assert_eq!((r.code, &last["error_code"], &last["status"]), (2, &json!("credentials"), &json!("error")));
+    assert!(r.err.contains("Not signed in") && last["session"].is_string(), "{}", r.err);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_interrupted_run_ends_its_events_with_a_result() {
+    let work = || responses_call("call_1", "sleep 20");
+    let fake = serve(vec![work(), responses_text("done"), work()]);
+    let m = machine();
+    m.configure(&fake, json!({}));
+    for (first, args) in [(true, vec!["-p", "run it", "--json"]), (false, vec!["-c", "-p", "again", "--json"])] {
+        if !first {
+            assert_eq!(m.run(&["-c", "-p", "go on"]).code, 0);
+        }
+        let mut child = m.command(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(|l| l.unwrap());
+        let mut events: Vec<Value> = vec![];
+        while events.last().is_none_or(|e| e["type"] != "tool_start") {
+            events.push(serde_json::from_str(&lines.next().expect("a tool_start event")).unwrap());
+        }
+        assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+        events.extend(lines.map(|l| serde_json::from_str::<Value>(&l).unwrap()));
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        let last = events.last().unwrap();
+        assert_eq!((&last["type"], &last["status"]), (&json!("result"), &json!("interrupted")), "{last}");
+        assert_eq!((&last["summary"], &last["session"]), (&json!("interrupted by the user"), &events[0]["path"]));
+        assert!(last["usage"]["model_calls"].is_number());
+    }
 }
