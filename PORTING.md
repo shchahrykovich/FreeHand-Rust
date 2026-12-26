@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `d1b0e38f9e0e845c2477b9b0dd7a5a069dd87184` (2026-12-24, version 0.1.6) |
+| Ported from commit | `faaeec523becd49dfa66830495ff82f5993212ea` (2026-12-25, version 0.1.6) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline d1b0e38..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff d1b0e38 Upstream -- src/freehand/runtime`
+2. `git log --oneline faaeec5..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff faaeec5 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -96,7 +96,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
 | ChatGPT sign-in, API keys (`login`, `logout`, `status`), `models`, `skills` | ported |
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
-| Headless mode `-p`, with `--json` events (schema 1) | ported |
+| Headless mode `-p`, with `--json` events (schema 1), a result with an `error_code` for a run that cannot start, and `--fork` to go on in a copy | ported |
+| Persistent reasoning (`--effort persistent`: GPT-6.3 Astra with an OpenAI API key, on OpenAI's own address) | ported |
 | Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md` or the first of the `instruction_fallbacks` files, `CLAUDE.md` by default, skills), project trust | ported |
 | Skills from `~/.agents/skills` (default profile only), `$FREEHAND_HOME/skills`, and the folders of a trusted project | ported |
@@ -116,7 +117,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Opening a long conversation with its recent turns only, and "Load earlier messages" for the rest | `control.py` (`HistoryIndex`), `export.py`, `server.py`, `web/app.js`, `web/timeline.js` | `freehand app` reads the journal itself and shows every turn at once: a conversation of 300 turns and 3000 commands opened in about 0.1 s (release build, 2026-12-18) |
-| In the model menu of `freehand app`: the connection menu to browse another saved connection, the search across connections, favorites, the source beside each model, and a choice made while the model works (shown as "High → Low (next turn)") | `web/app.js`, `server.py` | the menu opens only between turns; it lists the active connection's models by name; as in Python, a click on a model keeps the menu open for the effort |
+| A model of another saved connection: the connection menu, the search across connections, favorites and the source beside each model in the model menu of `freehand app`; the lists per connection of `/model` in the terminal; moving a running conversation to another connection. Also a choice made while the model works (shown as "High → Low (next turn)") | `connections.py` (`session_route`, `move_session`), `web/app.js`, `server.py`, `control.py`, `ui.py`, `tui.py` | the menu opens only between turns; both lists hold the models of the conversation's own connection; as in Python, a click on a model keeps the menu open for the effort |
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
 | `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
 | Snapshots and `/undo` | `snapshots.py` | deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
@@ -126,7 +127,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | User slash commands (Markdown files), skills by name with `/`, also in the middle of a message | `usercommands.py`, `tui.py` | `/skills` lists the skills |
 | Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
 | Plan limits display | `limits.py` | |
-| Model metadata (efforts per model, effort fitting), models.dev catalog sync | `modelmetadata.py`, `session.py` | `--effort` is sent as given |
+| Model metadata (efforts per model, effort fitting), models.dev catalog sync (by hand and in the background) and the prices it brings | `modelmetadata.py`, `session.py` | `--effort` is sent as given, except `persistent`, which is refused where it is not offered; the catalog's times in the shared `models.json` are kept |
 | HTML export and resume replay from the journal | `export.py`, `html_preview.py` | Markdown export is ported |
 | GitHub Copilot provider | `runtime/copilot.py`, `copilot_bridge.py` | |
 | Vertex AI (Google sign-in) | `runtime/auth.py` | `"auth": "google"` stops with a message that names the Python Freehand |
