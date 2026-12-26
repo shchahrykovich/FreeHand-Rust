@@ -809,7 +809,8 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
 /// output limits, as /model and a new session give it, so the context meter and compaction follow the model in use
 /// rather than the one the session was saved with.
 pub fn apply_run_overrides(config: &mut Map<String, Value>, overrides: Map<String, Value>) {
-    if let Some(model) = overrides.get("model").and_then(Value::as_str) {
+    let saved = config.get("model").and_then(Value::as_str);
+    if let Some(model) = overrides.get("model").and_then(Value::as_str).filter(|m| Some(*m) != saved) {
         let mut wanted = config.clone();
         wanted.extend(overrides.clone());
         config.extend(model_changes(&wanted, model));
@@ -2112,6 +2113,37 @@ pub mod tests {
             assert_eq!(both, (small, json!(120000), json!("max")), "an explicit effort is kept");
             let effort = apply(json!({}), json!({"reasoning_effort": "max"}));
             assert_eq!(effort, (json!("gpt-6.1-sol"), json!(500000), json!("max")), "the window stays");
+        });
+    }
+
+    #[test]
+    fn repeating_the_saved_model_on_a_resume_keeps_the_saved_settings() {
+        // Upstream #975: `--resume ID --model <the same>` put the model's configured options over the session's own.
+        with_home(|home| {
+            std::fs::write(
+                home.join("models.json"),
+                r#"{"models": {"gpt-6.1-sol": {"context_window": 500000}, "gpt-6-sol": {"context_window": 272000}}}"#,
+            )
+            .unwrap();
+            let config = json!({"model": "gpt-6.1-sol", "provider": "openai-responses", "context_window": 500000,
+                "reasoning_effort": "high", "max_output_tokens": 8000, "service_tier": "priority",
+                "model_defaults": {"reasoning_effort": "medium"},
+                "model_options": {
+                    "gpt-6.1-sol": {"reasoning_effort": "low", "context_window": 400000, "max_output_tokens": 4000,
+                        "service_tier": "flex"},
+                    "gpt-6-sol": {"reasoning_effort": "low", "max_output_tokens": 2048}}});
+            let mut config = config.as_object().unwrap().clone();
+            let saved = config.clone();
+            let mut apply = |overrides: Value| {
+                apply_run_overrides(&mut config, overrides.as_object().unwrap().clone());
+                config.clone()
+            };
+            assert_eq!(apply(json!({"model": "gpt-6.1-sol"})), saved);
+            let effort = apply(json!({"model": "gpt-6.1-sol", "reasoning_effort": "medium"}));
+            assert_eq!((&effort["reasoning_effort"], &effort["max_output_tokens"]), (&json!("medium"), &json!(8000)));
+            let other = apply(json!({"model": "gpt-6-sol"}));
+            let values = ["context_window", "reasoning_effort", "max_output_tokens", "service_tier"];
+            assert_eq!(values.map(|k| other[k].clone()), [json!(272000), json!("low"), json!(2048), Value::Null]);
         });
     }
 
