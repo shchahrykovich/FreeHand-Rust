@@ -733,8 +733,11 @@ pub fn remember_models(models: &[(String, String, Option<i64>)]) -> std::io::Res
     let mut cache = Map::new();
     cache.insert("fetched".into(), util::float(util::now()));
     cache.insert("models".into(), Value::Object(known));
-    if let Some(e) = previous.get("efforts").filter(|e| truthy(Some(e))) {
-        cache.insert("efforts".into(), e.clone());
+    // of the catalog that the Python Freehand reads, not of a service's list
+    for key in ["efforts", "catalog_synced", "catalog_tried"] {
+        if let Some(e) = previous.get(key).filter(|e| truthy(Some(e))) {
+            cache.insert(key.into(), e.clone());
+        }
     }
     util::write_json(&auth::home().join("models.json"), &Value::Object(cache)).map(|_| ())
 }
@@ -2113,6 +2116,23 @@ pub mod tests {
             assert_eq!(both, (small, json!(120000), json!("max")), "an explicit effort is kept");
             let effort = apply(json!({}), json!({"reasoning_effort": "max"}));
             assert_eq!(effort, (json!("gpt-6.1-sol"), json!(500000), json!("max")), "the window stays");
+        });
+    }
+
+    #[test]
+    fn a_fetched_model_list_keeps_what_python_wrote_about_its_catalog() {
+        // Upstream #1039: without its times, the Python Freehand reads the whole catalog again.
+        with_home(|home| {
+            let path = home.join("models.json");
+            let cache = r#"{"fetched": 1.0, "catalog_synced": 5.5, "models": {"m": {"cost": {"input": 1}}},
+                "catalog_tried": 6.5, "efforts": {"m": "low high"}}"#;
+            std::fs::write(&path, cache).unwrap();
+            remember_models(&[("m".into(), "Model".into(), Some(1000))]).unwrap();
+            let kept = models_cache();
+            let keys: Vec<&String> = kept.keys().collect();
+            assert_eq!(keys, ["fetched", "models", "efforts", "catalog_synced", "catalog_tried"]);
+            assert_eq!((&kept["catalog_synced"], &kept["catalog_tried"]), (&json!(5.5), &json!(6.5)));
+            assert_eq!(kept["models"]["m"]["cost"]["input"], 1);
         });
     }
 
