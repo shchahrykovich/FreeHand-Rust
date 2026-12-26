@@ -1097,6 +1097,20 @@ pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<Info> {
     found
 }
 
+/// *src*'s journal into *new*, whole lines only and written in one step: another process may be appending to it, and a
+/// trailing line caught mid-write would otherwise join the next record written here onto itself.
+fn copy_journal(src: &Path, new: &Path) -> std::io::Result<()> {
+    let data = match std::fs::read(src.join("log/journal.jsonl")) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match data.iter().rposition(|b| *b == b'\n') {
+        Some(end) => util::write_atomic(&new.join("log/journal.jsonl"), &data[..=end]),
+        None => Ok(()),
+    }
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -1129,9 +1143,7 @@ pub fn fork(d: &Path) -> Result<PathBuf, String> {
         }
     }
     std::fs::create_dir_all(new.join("log")).map_err(io)?;
-    if d.join("log/journal.jsonl").exists() {
-        std::fs::copy(d.join("log/journal.jsonl"), new.join("log/journal.jsonl")).map_err(io)?;
-    }
+    copy_journal(d, &new).map_err(io)?;
     let messages = util::read_json(&d.join("messages.json")).unwrap_or(json!([]));
     util::write_json(&new.join("messages.json"), &messages).map_err(io)?;
     std::fs::create_dir_all(new.join(".state")).map_err(io)?;

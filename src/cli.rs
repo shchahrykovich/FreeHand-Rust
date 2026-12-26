@@ -306,21 +306,15 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     }
     if let Some(task) = args.task.clone() {
-        return run_print(&task, &cwd, overrides, args.json, args.cont, args.resume.clone());
+        return run_print(&task, &cwd, overrides, &args);
     }
     crate::repl::run_interactive(&cwd, &args, overrides)
 }
 
 /// Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the task is the
-/// next message of an earlier session; `-` reads the task from standard input.
-pub fn run_print(
-    task: &str,
-    cwd: &Path,
-    overrides: Map<String, Value>,
-    as_json: bool,
-    cont: bool,
-    resume: Option<String>,
-) -> i32 {
+/// next message of an earlier session; *fork* goes on in a copy of it; `-` reads the task from standard input.
+pub fn run_print(task: &str, cwd: &Path, overrides: Map<String, Value>, args: &Cli) -> i32 {
+    let (as_json, cont, resume) = (args.json, args.cont, args.resume.as_deref());
     let mut task = task.to_string();
     if task.trim() == "-" {
         task.clear();
@@ -331,7 +325,7 @@ pub fn run_print(
         return 2;
     }
     let mut d: Option<PathBuf> = None;
-    match resume.as_deref() {
+    match resume {
         Some(id) if !id.is_empty() => match session::find(id) {
             Some(found) => d = Some(found),
             None => {
@@ -344,6 +338,18 @@ pub fn run_print(
             None => eprintln!("No earlier session in this directory; starting a new one."),
         },
         _ => {}
+    }
+    if let Some(picked) = d.as_ref().filter(|_| args.fork) {
+        let copy = match session::fork(picked) {
+            Ok(copy) => copy,
+            Err(e) => {
+                eprintln!("Cannot fork the session: {e}");
+                return 2;
+            }
+        };
+        let name = |d: &Path| d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        eprintln!("Forked {} into {}.", name(picked), name(&copy));
+        d = Some(copy);
     }
     let (rc, summary) = match d {
         Some(d) => {
