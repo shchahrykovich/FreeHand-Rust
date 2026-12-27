@@ -8,6 +8,7 @@
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -598,6 +599,10 @@ pub struct Picker {
     pub title: String,
     /// (value, description)
     pub items: Vec<(String, String)>,
+    /// What stands beside a value instead of its description, and is not searched: a model's prices.
+    pub hints: HashMap<String, String>,
+    /// A line under the title, or nothing.
+    pub note: String,
     pub current: String,
     pub filter: String,
     /// The marked row, as an index into `visible()`.
@@ -607,7 +612,22 @@ pub struct Picker {
 impl Picker {
     pub fn new(title: &str, items: Vec<(String, String)>, current: &str) -> Picker {
         let at = items.iter().position(|(v, _)| v == current).unwrap_or(0);
-        Picker { title: title.into(), items, current: current.into(), filter: String::new(), at }
+        Picker {
+            title: title.into(),
+            items,
+            hints: HashMap::new(),
+            note: String::new(),
+            current: current.into(),
+            filter: String::new(),
+            at,
+        }
+    }
+
+    /// Show these beside their values, with a line that says what they are. Without any the list stays as it was.
+    pub fn with_hints(mut self, hints: HashMap<String, String>, note: &str) -> Picker {
+        self.note = if hints.is_empty() { String::new() } else { note.into() };
+        self.hints = hints;
+        self
     }
 
     pub fn visible(&self) -> Vec<usize> {
@@ -664,11 +684,15 @@ pub fn picker_frame(p: &Picker, width: usize) -> Frame {
     let title_row = paint("1", &head) + &typed + &paint("2", hint);
     let cursor = (1, (width_of(&head) + width_of(&typed)).min(width - 1));
     rows.push(title_row);
+    if !p.note.is_empty() {
+        rows.push(paint("2", &fit(&format!("  {}", p.note), width - 1)));
+    }
     let shown = p.visible();
     let start = p.at.saturating_sub(PICKER_ROWS / 2).min(shown.len().saturating_sub(PICKER_ROWS));
     let label_w = shown.iter().map(|&i| width_of(&p.items[i].0)).max().unwrap_or(0).min(40) + 3;
     for (row, &i) in shown.iter().enumerate().skip(start).take(PICKER_ROWS) {
         let (value, about) = &p.items[i];
+        let about = p.hints.get(value).unwrap_or(about);
         let marked = row == p.at;
         let now = if *value == p.current { "✓ " } else { "  " };
         let label = format!("{now}{:<label_w$}", fit(value, label_w - 1), label_w = label_w);
@@ -1453,6 +1477,28 @@ mod tests {
         assert_eq!(rows.len(), 2 + PICKER_ROWS + 2);
         p.handle(Key::Down);
         assert_eq!(p.handle(Key::Enter), Pick::Chosen("m26".into()));
+    }
+
+    #[test]
+    fn prices_stand_beside_the_models_that_have_them() {
+        let hints = HashMap::from([("claude-opus-5-5".to_string(), "in $4  read $0.2  write $5  out $20".to_string())]);
+        let mut p = models().with_hints(hints, "Standard USD / 1M tokens");
+        let frame = picker_frame(&p, 80);
+        let rows: Vec<String> = frame.rows.iter().map(|r| plain(r)).collect();
+        assert_eq!(rows[2], "  Standard USD / 1M tokens");
+        assert!(rows[3].contains("claude-opus-5-5") && rows[3].ends_with("in $4  read $0.2  write $5  out $20"));
+        assert!(rows[4].ends_with("Claude Sonnet 5.5"), "{}", rows[4]); // no price: its name, as before
+        assert_eq!(frame.cursor.0, 1);
+        assert!(picker_frame(&p, 30).rows.iter().all(|r| width_of(&plain(r)) <= 30));
+        // the display name still finds the model, and a price does not
+        for c in "Opus 5.5".chars() {
+            p.handle(Key::Char(c));
+        }
+        assert_eq!(p.visible(), vec![0]);
+        p.handle(Key::ToStart);
+        p.handle(Key::Char('$'));
+        assert!(p.visible().is_empty());
+        assert_eq!(models().with_hints(HashMap::new(), "unused").note, "");
     }
 
     /// What a person typed can hold a secret: the history is the owner's alone, as rustyline kept it, even when an

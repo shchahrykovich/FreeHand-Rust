@@ -5,9 +5,11 @@
 use crate::cli::{record_message, watch_interrupts, Cli};
 use crate::render::{self, Renderer};
 use crate::runtime::agent::{Agent, TurnError};
+use crate::runtime::pricing;
 use crate::session;
 use crate::tui;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -467,7 +469,9 @@ impl Repl {
             }
         }
         let items = self.models.clone().unwrap_or_default();
-        let mut picker = tui::Picker::new("Switch model", items, &self.agent.model());
+        let prices = standard_prices(items.iter().map(|(slug, _)| slug.as_str()), &session::models_cache());
+        let mut picker = tui::Picker::new("Switch model", items, &self.agent.model())
+            .with_hints(prices, "Standard USD / 1M tokens · read/write = cache");
         match tui::pick(&mut picker) {
             Ok(Some(model)) if model != self.agent.model() => self.set_model(&model),
             Ok(_) => {}
@@ -501,6 +505,44 @@ impl Repl {
     }
 }
 
+/// Python's `f"{x:.6g}"`, for an amount that is not negative.
+fn six_digits(x: f64) -> String {
+    if x == 0.0 {
+        return "0".into();
+    }
+    let short = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }.to_string();
+    let text = format!("{x:.5e}");
+    let (digits, power) = text.split_once('e').expect("an exponent");
+    let power: i32 = power.parse().expect("a number");
+    if (-4..6).contains(&power) {
+        short(&format!("{x:.*}", (5 - power) as usize))
+    } else {
+        format!("{}e{}{:02}", short(digits), if power < 0 { '-' } else { '+' }, power.abs())
+    }
+}
+
+/// The prices the model picker shows, for the models that have any: reference prices, not a connection's negotiated
+/// rate. A rate that is not known is a dash, which is not the same as one of zero. `cache` is models.json, read once
+/// for the whole list.
+fn standard_prices<'a>(models: impl Iterator<Item = &'a str>, cache: &Map<String, Value>) -> HashMap<String, String> {
+    let amount = |rate: &Value, key: &str| match rate.get(key).and_then(Value::as_f64) {
+        Some(v) if (0.0..1e300).contains(&v) => format!("${}", six_digits(v * 1e6)),
+        _ => "—".to_string(),
+    };
+    let synced = |name: &str| cache.get("models")?.get(name)?.get("pricing").filter(|p| p.is_object());
+    let hint = |model: &str| {
+        let base = pricing::base_model(model);
+        let rate = pricing::lookup(&base)
+            .or_else(|| synced(model))
+            .or_else(|| synced(&base))
+            .or_else(|| synced(&base.to_lowercase()))
+            .filter(|r| r.as_object().is_some_and(|r| !r.is_empty()))?;
+        let [inp, read, write, out] = ["input", "cached_input", "cache_write", "output"].map(|key| amount(rate, key));
+        Some((model.to_string(), format!("in {inp}  read {read}  write {write}  out {out}")))
+    };
+    models.filter_map(hint).collect()
+}
+
 /// The models of the session's own API, asked with the credential its calls use: (slug, display name).
 fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
     let name = agent.provider.name();
@@ -518,4 +560,35 @@ fn session_models(agent: &Agent) -> Result<Vec<(String, String)>, String> {
 enum Flow {
     Go,
     Quit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_prices_keep_zero_separate_from_missing() {
+        let cache = json!({"models": {
+            "atlas": {"pricing": {"input": 2e-6, "cached_input": 0, "output": 1e-5}},
+            "odd": {"pricing": {"input": "2", "cached_input": -1.0, "cache_write": true, "output": 1e300}},
+            "empty": {"pricing": {}}, "bare": {"context_window": 1000},
+            "claude-opus-5-5": {"pricing": {"input": 1.0}}}});
+        let models = ["atlas", "gw/atlas", "odd", "empty", "bare", "unknown", "gw/claude-opus-5-5"];
+        let prices = standard_prices(models.into_iter(), cache.as_object().unwrap());
+        assert_eq!(prices["atlas"], "in $2  read $0  write —  out $10");
+        assert_eq!(prices["gw/atlas"], prices["atlas"]);
+        assert_eq!(prices["odd"], "in —  read —  write —  out —");
+        // the built-in table goes before the synced catalog, as in the cost of a turn
+        assert_eq!(prices["gw/claude-opus-5-5"], "in $4  read $0.2  write $5  out $20");
+        assert_eq!(prices.len(), 4);
+        assert!(standard_prices(["atlas"].into_iter(), &Map::new()).is_empty());
+    }
+
+    #[test]
+    fn six_digits_are_those_of_python() {
+        let cases = [(0.0, "0"), (0.022, "0.022"), (20.0, "20"), (0.1 + 0.2, "0.3"), (1234567.0, "1.23457e+06")];
+        for (x, text) in cases.into_iter().chain([(0.00001, "1e-05"), (999999.9, "1e+06"), (123456.0, "123456")]) {
+            assert_eq!(six_digits(x), text);
+        }
+    }
 }
