@@ -117,3 +117,50 @@ fn a_budget_stops_a_recovered_history_before_it_spends() {
     assert_eq!(transcript(&root), items);
     assert!(fake.requests.lock().unwrap().is_empty());
 }
+
+/// Upstream #1034: the second edit was measured against the last save, so an item of the first was sent twice, or an
+/// unsaved one was lost.
+#[test]
+fn a_second_edit_before_a_save_does_not_repeat_or_drop_items() {
+    for skip in [1, 0] {
+        let fake = serve(vec![]);
+        let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
+        let path = root.join("transcript.json");
+        let mut a = agent(&root);
+        a.items = vec![said("user", "u1"), said("assistant", "a1")];
+        a.save_transcript(true).unwrap();
+        let mut grown = a.items.clone();
+        grown.extend([said("user", "u2"), said("assistant", "a2")]);
+        write(&path, &json!({"items": grown}).to_string());
+        a.load_transcript_if_edited("before the call");
+        a.items.push(said("user", "u3")); // output of the current turn, not saved yet
+        let again = &grown[skip..];
+        write(&path, &format!("{:#}", json!({"items": again})));
+        a.load_transcript_if_edited("mid-turn");
+        assert_eq!(a.items, [again, &[said("user", "u3")]].concat(), "{skip}");
+    }
+}
+
+#[test]
+fn a_second_edit_after_shortening_the_history_keeps_the_unsaved_call_and_its_result() {
+    let fake = serve(vec![]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
+    let path = root.join("transcript.json");
+    let mut a = agent(&root);
+    a.items = vec![said("user", "question"), said("assistant", "old answer")];
+    a.save_transcript(true).unwrap();
+    let first = json!({"items": [said("user", "question")]}).to_string();
+    write(&path, &first);
+    a.load_transcript_if_edited("before the call");
+    let call = json!({"type": "function_call", "name": "bash", "call_id": "c1", "arguments": "{}"});
+    let result = json!({"type": "function_call_output", "call_id": "c1", "output": "done"});
+    a.items.extend([call.clone(), result.clone()]);
+    let edited = said("user", "revised question");
+    write(&path, &json!({"items": [edited]}).to_string());
+    a.load_transcript_if_edited("mid-turn");
+    assert_eq!(a.items, [edited, call, result]);
+    // the journal compares the second edit with the first, not with the last save
+    let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!((&last["items_before"], &last["bytes_before"]), (&json!(1), &json!(first.len())));
+}

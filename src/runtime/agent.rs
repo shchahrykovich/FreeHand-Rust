@@ -1115,7 +1115,7 @@ each got an error result. Re-run them if still needed."
                 return;
             }
         };
-        let before = self.saved_len.min(self.items.len());
+        let (before, bytes_before) = (self.saved_len.min(self.items.len()), self.saved_bytes);
         let old: Vec<Value> = self.items[..before].to_vec();
         let turn = ival(&self.meta, "turn");
         self.trace.edit(turn, when, &old, &items);
@@ -1130,6 +1130,8 @@ each got an error result. Re-run them if still needed."
         } else {
             self.items = items.clone();
             self.items.extend(tail.iter().cloned());
+            // What the file now holds, so that a second edit before the next save takes only the items added after it.
+            (self.saved_len, self.saved_bytes) = (n_items, raw.len());
         }
         self.transcript_sha = digest;
         self.edited_pending = true;
@@ -1153,13 +1155,13 @@ each got an error result. Re-run them if still needed."
         self.journal(
             "transcript_edit",
             json!({"when": when, "items_before": before, "items_after": n_items, "tail": tail.len(),
-            "bytes_before": self.saved_bytes, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
+            "bytes_before": bytes_before, "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1,
             "images_before": i0, "images_after": i1, "viewed": viewed}),
         );
         self.observe(
             "transcript_edit",
             json!({"when": when, "before": before, "after": n_items,
-            "bytes_before": self.saved_bytes,
+            "bytes_before": bytes_before,
             "bytes_after": raw.len(), "tokens_before": t0v, "tokens_after_est": t1, "images_before": i0,
                 "images_after": i1,
             "viewed": viewed}),
