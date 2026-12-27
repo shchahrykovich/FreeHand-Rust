@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `faaeec523becd49dfa66830495ff82f5993212ea` (2026-12-25, version 0.1.6) |
+| Ported from commit | `6812004f612c3814039ad331217360b39c3680c0` (2026-12-26, version 0.2.0) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline faaeec5..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff faaeec5 Upstream -- src/freehand/runtime`
+2. `git log --oneline 6812004..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 6812004 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -88,7 +88,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 
 | Area | Status |
 | --- | --- |
-| The agent loop: one `bash` tool, status line, harness notes, `transcript.json` edits, repair of unanswered calls, cancel | ported |
+| The agent loop: one `bash` tool, status line, harness notes, `transcript.json` edits (a rejected one is undone, and what was added after it stays), repair of unanswered calls, cancel | ported |
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Local images in the transcript (a path or a `file:` URL): copied once to the session's `image-blobs/`, the same bytes in every later request | ported |
@@ -98,10 +98,10 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Sessions: create, list, resume, continue, fork, rename, delete, Markdown export | ported |
 | Headless mode `-p`, with `--json` events (schema 1), a result with an `error_code` for a run that cannot start, and `--fork` to go on in a copy | ported |
 | Persistent reasoning (`--effort persistent`: GPT-6.3 Astra with an OpenAI API key, on OpenAI's own address) | ported |
-| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
+| Interactive mode: an input box with a footer (model, context, cost), `?` for shortcuts, a model picker (`/model`, Alt-P) with the standard prices of the models and the commands `/new /resume /fork /rename /status /usage /model /effort /thinking /context /export /skills /help /quit` and `!command` | ported, simpler than Python |
 | Context block of the first message (environment, `AGENTS.md` or the first of the `instruction_fallbacks` files, `CLAUDE.md` by default, skills), project trust | ported |
 | Skills from `~/.agents/skills` (default profile only), `$FREEHAND_HOME/skills`, and the folders of a trusted project | ported |
-| Rewinds in a session's journal | respected by the Markdown export and by `freehand app`; making a rewind is not ported |
+| Rewinds in a session's journal | respected by the Markdown export and by `freehand app`; making a rewind (and with it `Agent.cut_items`) is not ported |
 | Questions from the model (`request_user_input`), with and without waiting for the answer | ported in `freehand app` |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
 | Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
@@ -119,7 +119,8 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Opening a long conversation with its recent turns only, and "Load earlier messages" for the rest | `control.py` (`HistoryIndex`), `export.py`, `server.py`, `web/app.js`, `web/timeline.js` | `freehand app` reads the journal itself and shows every turn at once: a conversation of 300 turns and 3000 commands opened in about 0.1 s (release build, 2026-12-18) |
 | A model of another saved connection: the connection menu, the search across connections, favorites and the source beside each model in the model menu of `freehand app`; the lists per connection of `/model` in the terminal; moving a running conversation to another connection. Also a choice made while the model works (shown as "High → Low (next turn)") | `connections.py` (`session_route`, `move_session`), `web/app.js`, `server.py`, `control.py`, `ui.py`, `tui.py` | the menu opens only between turns; both lists hold the models of the conversation's own connection; as in Python, a click on a model keeps the menu open for the effort |
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
-| `freehand web`, `acp`, `mcp`, `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `stats.py` | |
+| `freehand web`, `acp`, `mcp` (with its browser sign-in, `mcp login`), `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `mcp_oauth.py`, `stats.py` | |
+| The daily check for a newer release and its notice in the terminal (setting `update_check`, `FREEHAND_NO_UPDATE_CHECK`) | `updates.py`, `ui.py` | it asks PyPI for the Python package and names `freehand update`; the port is updated with Homebrew |
 | Snapshots and `/undo` | `snapshots.py` | deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
 | Native Windows (Git Bash, job objects, a console of its own, the desktop build) | `runtime/osutil.py`, `winpty.py`, `gitpaths.py`, `install.ps1`, `desktop/` | the port needs a Unix system |
 | Lifecycle hooks | `hooks.py` | |
