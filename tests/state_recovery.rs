@@ -164,3 +164,99 @@ fn a_second_edit_after_shortening_the_history_keeps_the_unsaved_call_and_its_res
     let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
     assert_eq!((&last["items_before"], &last["bytes_before"]), (&json!(1), &json!(first.len())));
 }
+
+const ORPHAN: &str = "No tool call found for function call output with call_id orphan.";
+
+fn orphan() -> Value {
+    json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"})
+}
+
+fn rejected() -> Reply {
+    Reply::Status(400, json!({"error": {"code": "validation_error", "message": ORPHAN}}).to_string())
+}
+
+/// What the person said, in a request or in transcript.json.
+fn from_user(items: &Value) -> Vec<Value> {
+    let items = items.as_array().unwrap();
+    items.iter().filter(|i| i["role"] == "user").map(|i| i["content"].clone()).collect()
+}
+
+/// Upstream #966: the restored copy is older than the message that was just written, which was lost with the edit.
+#[test]
+fn a_rejected_edit_keeps_the_new_messages_and_their_attachments() {
+    let png = unb64(PNG_B64);
+    let image = freehand::runtime::images::image_part(&png).unwrap();
+    let mut snapshot = image.clone();
+    snapshot["image_url"] = json!(format!("freehand-image:{}", freehand::util::sha_hex(&png)));
+    let text = |t: &str| json!({"type": "input_text", "text": t});
+    for resume in [false, true] {
+        let failed = Reply::Status(401, json!({"error": {"message": "Authentication failed"}}).to_string());
+        let mut replies = vec![responses_text("ok")];
+        replies.extend(resume.then_some(failed));
+        replies.extend([rejected(), responses_text("ok")]);
+        let fake = serve(replies);
+        let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+        let mut a = agent(&root);
+        a.start().unwrap();
+        assert_eq!(a.submit("first", vec![], true).unwrap().0, "replied");
+        let mut items = transcript(&root);
+        items.push(orphan());
+        write(&root.join("transcript.json"), &json!({"items": items}).to_string());
+        if resume {
+            a.shared.queue_message("queued", vec![image.clone()]);
+            assert_eq!(a.submit("next", vec![image.clone()], true).unwrap().0, "error");
+            let sent = fake.requests.lock().unwrap()[1].body["input"].clone();
+            assert_eq!(from_user(&sent).last().unwrap(), &json!([text("queued"), image]));
+            let saved = meta(&root);
+            assert!(!saved.to_string().contains("data:image/"));
+            let tail = from_user(&saved["transcript_edit_tail"]);
+            assert_eq!(tail, [json!([text("next"), snapshot]), json!([text("queued"), snapshot])]);
+            let mut b = agent(&root);
+            b.start().unwrap();
+            b.add_user_context("context before restart").unwrap();
+            a = agent(&root);
+            a.start().unwrap();
+            assert_eq!(a.submit("again", vec![], true).unwrap(), ("replied".into(), "ok".into()));
+        } else {
+            assert_eq!(a.submit("next", vec![image.clone()], true).unwrap(), ("replied".into(), "ok".into()));
+        }
+        let mut expected = vec![json!([text("first")]), json!([text("next"), image])];
+        if resume {
+            expected.push(json!([text("queued"), image]));
+            expected.extend(["context before restart", "again"].map(|t| json!([text(t)])));
+        }
+        let sent: Vec<Value> = fake.requests.lock().unwrap().iter().map(|r| r.body["input"].clone()).collect();
+        assert_eq!(sent.len(), if resume { 4 } else { 3 });
+        let [refused, accepted] = &sent[sent.len() - 2..] else { unreachable!() };
+        assert!(refused.as_array().unwrap().contains(&orphan()) && !accepted.as_array().unwrap().contains(&orphan()));
+        assert_eq!((from_user(refused), from_user(accepted)), (expected.clone(), expected.clone()), "{resume}");
+        let kept = json!(transcript(&root));
+        let stored = json!(expected).to_string().replace(&image.to_string(), &snapshot.to_string());
+        assert_eq!(json!(from_user(&kept)).to_string(), stored);
+        assert!(!kept.as_array().unwrap().contains(&orphan()));
+        // accepted: nothing is left to put back
+        assert!(meta(&root).get("transcript_edit_tail").is_none());
+        assert_eq!(meta(&root)["transcript_edit_pending"], false);
+    }
+}
+
+#[test]
+fn a_rejected_edit_keeps_the_command_that_made_it_and_its_result() {
+    let edit = "python3 -c \"import json, os; p = os.environ['FREEHAND_SESSION'] + '/transcript.json'; \
+        t = json.load(open(p)); t['items'].append({'type': 'function_call_output', 'call_id': 'orphan', \
+        'output': 'invalid edit'}); json.dump(t, open(p, 'w'))\"";
+    let fake = serve(vec![responses_call("c1", edit), rejected(), responses_text("done")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "t");
+    assert_eq!(agent(&root).run().unwrap(), 0);
+    let sent: Vec<Value> = fake.requests.lock().unwrap().iter().map(|r| r.body["input"].clone()).collect();
+    assert_eq!(sent.len(), 3);
+    let pair = |items: &Value| -> Vec<Value> {
+        items.as_array().unwrap().iter().filter(|i| i["call_id"] == "c1").cloned().collect()
+    };
+    let completed = pair(&sent[1]);
+    let kinds: Vec<&Value> = completed.iter().map(|i| &i["type"]).collect();
+    assert_eq!(kinds, ["function_call", "function_call_output"]);
+    assert_eq!(pair(&sent[2]), completed);
+    assert!(sent[2].to_string().contains("last accepted transcript was restored"));
+    assert!(!transcript(&root).contains(&orphan()));
+}

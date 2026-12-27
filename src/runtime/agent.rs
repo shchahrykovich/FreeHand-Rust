@@ -560,6 +560,8 @@ pub struct Agent {
     pub saved_bytes: usize,
     /// An edited transcript has not yet been accepted by the API.
     pub edited_pending: bool,
+    /// Items of the current turn that are not part of that edit: put back when the API rejects it.
+    edit_tail: Vec<Value>,
     /// The estimated context after an edit, until a request reports usage.
     pub context_est: Option<i64>,
     /// Harness notes queued for the next turn.
@@ -812,6 +814,7 @@ impl Agent {
             saved_len: 0,
             saved_bytes: 0,
             edited_pending: false,
+            edit_tail: vec![],
             context_est: None,
             notes: vec![],
             state_loaded: false,
@@ -985,6 +988,7 @@ impl Agent {
         self.request_ends.clear();
         self.cache = PromptCache::default();
         self.edited_pending = false;
+        self.edit_tail.clear();
         if before > 0 {
             self.notes.push(format!(
                 "[harness] the person switched the model from {previous} to {model}. {} was converted to the {} API \
@@ -1080,6 +1084,11 @@ each got an error result. Re-run them if still needed."
             self.items = items;
         }
         self.meta.insert("transcript_edit_pending".into(), json!(self.edited_pending));
+        if self.edited_pending && !self.edit_tail.is_empty() {
+            self.meta.insert("transcript_edit_tail".into(), json!(self.edit_tail));
+        } else {
+            self.meta.shift_remove("transcript_edit_tail");
+        }
         let raw = util::write_json(&self.h.join("transcript.json"), &json!({"items": self.items}))?;
         self.saved_bytes = raw.len();
         self.transcript_sha = sha_hex(&raw);
@@ -1125,6 +1134,9 @@ each got an error result. Re-run them if still needed."
             && !extra.is_empty()
             && items[..before] == old[..]
             && extra.iter().all(images::image_message);
+        if !self.edited_pending {
+            self.edit_tail = tail.clone();
+        }
         if append_view {
             self.items.extend(extra.iter().cloned());
         } else {
@@ -1234,6 +1246,8 @@ each got an error result. Re-run them if still needed."
             self.meta.insert("turn".into(), json!(turn));
         }
         self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
+        let tail = meta.get("transcript_edit_tail").and_then(Value::as_array).filter(|_| self.edited_pending);
+        self.edit_tail = tail.cloned().unwrap_or_default();
         let path = self.h.join("transcript.json");
         let raw = match std::fs::read(&path) {
             Err(e) if missing(&e) => return Ok(!meta.is_empty()),
@@ -2413,6 +2427,22 @@ because waiting does not start a server"),
         Ok(if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 })
     }
 
+    /// Add what the person said to the conversation, and to what a rejected edit would put back.
+    fn append_user(&mut self, text: &str, images: &[Value]) -> Value {
+        let mut parts = vec![json!({"type": "input_text", "text": text})];
+        parts.extend(images.iter().cloned());
+        let mut item = self.provider.user(&parts);
+        if self.edited_pending {
+            if !images.is_empty() {
+                // meta.json and the transcript must share the snapshot, not the attachment itself.
+                item = imagefiles::capture_attached(item, self.provider.name(), &self.cfg, &self.h);
+            }
+            self.edit_tail.push(item.clone());
+        }
+        self.items.push(item.clone());
+        item
+    }
+
     /// Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`). Fails with
     /// SessionBusy while another Freehand process runs a turn of this session.
     pub fn add_user_context(&mut self, text: &str) -> Result<(), TurnError> {
@@ -2420,9 +2450,12 @@ because waiting does not start a server"),
         let _lock = self.session_lock()?;
         self.sync();
         self.load_transcript_if_edited("between turns");
-        self.items.push(self.provider.user(&[json!({"type": "input_text", "text": text})]));
+        self.append_user(text, &[]);
         self.journal("user", json!({"text": text, "context_only": true}));
         self.save_transcript(true)?;
+        if self.edited_pending {
+            self.save_meta();
+        }
         Ok(())
     }
 
@@ -2471,13 +2504,13 @@ because waiting does not start a server"),
         self.check_cancel()?;
         self.load_transcript_if_edited("between turns");
         self.flush_notes();
-        let n_images = images.len();
-        let mut parts = vec![json!({"type": "input_text", "text": text})];
-        parts.extend(images);
-        self.items.push(self.provider.user(&parts));
-        self.journal("user", json!({"text": text, "images": n_images}));
+        self.append_user(text, &images);
+        self.journal("user", json!({"text": text, "images": images.len()}));
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true)?;
+        if self.edited_pending {
+            self.save_meta();
+        }
         let (mut status, summary) = self.run_turn(interactive)?;
         if status == "done" {
             status = "replied".into(); // a headless follow-up still replies within a resumable session
@@ -2521,11 +2554,13 @@ because waiting does not start a server"),
         )
     }
 
+    /// The last transcript the API accepted, and after it what was added since the edit.
     fn restore_last_good(&mut self) -> bool {
         match util::read_json(&self.state_dir.join("transcript.last_good.json")) {
             Ok(v) => match v.get("items").and_then(Value::as_array) {
                 Some(items) => {
                     self.items = items.clone();
+                    self.items.append(&mut self.edit_tail);
                     true
                 }
                 None => false,
@@ -2582,14 +2617,18 @@ because waiting does not start a server"),
                 self.save_transcript(true)?;
             }
             self.flush_notes();
-            for (text, images) in self.shared.take_pending() {
-                let mut parts = vec![json!({"type": "input_text", "text": text})];
-                parts.extend(images.iter().cloned());
-                let message = self.provider.user(&parts);
+            let pending = self.shared.take_pending();
+            for (text, images) in &pending {
+                let message = self.append_user(text, images);
                 if let Some(before) = &mut rollback {
-                    before.items.push(message.clone()); // it arrived while the forced summary was running
+                    before.items.push(message); // it arrived while the forced summary was running
                 }
-                self.items.push(message);
+            }
+            if !pending.is_empty() && self.edited_pending {
+                self.save_transcript(true)?;
+                self.save_meta();
+            }
+            for (text, images) in pending {
                 self.journal("user", json!({"text": text, "queued": true, "images": images.len()}));
                 self.observe("delivered", json!({"text": text, "images": images}));
             }
@@ -2715,6 +2754,9 @@ because waiting does not start a server"),
                             self.meta.insert("rejected_compaction".into(), json!(before.summary));
                             self.items = before.items;
                             self.edited_pending = before.edited_pending;
+                            if !self.edited_pending {
+                                self.edit_tail.clear();
+                            }
                             self.context_est = Some(self.context_tokens());
                             let body = util::clip(&exc.body, 1500);
                             self.journal("transcript_revert", json!({"reason": "compaction", "error": body}));
@@ -2756,6 +2798,7 @@ because waiting does not start a server"),
             };
             self.meta.shift_remove("rejected_compaction");
             self.edited_pending = false; // the API accepted what we sent
+            self.edit_tail.clear();
             self.account(&resp);
             rollback = None;
             if let Some(mut cp) = checkpoint {

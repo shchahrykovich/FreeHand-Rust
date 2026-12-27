@@ -223,21 +223,29 @@ fn url_of(block: &Map<String, Value>) -> Option<&str> {
 
 /// `items` with every image that `convert` gives a new address; None when there is none. `convert` answers None for
 /// an image to leave as it is, and the reason for one that cannot be sent: a note takes the place of that image only.
+/// `inline` also asks it about a picture that a Claude image block holds itself, as a data URL.
 fn replace(
     items: &[Value],
     provider: &str,
+    inline: bool,
     convert: &mut dyn FnMut(&str) -> Result<Option<String>, Reason>,
 ) -> Option<Vec<Value>> {
     type Convert<'a> = &'a mut dyn FnMut(&str) -> Result<Option<String>, Reason>;
 
-    fn part(block: &Value, provider: &str, convert: Convert) -> Option<Value> {
+    fn part(block: &Value, provider: &str, inline: bool, convert: Convert) -> Option<Value> {
         let b = block.as_object()?;
         if b.get("type").and_then(Value::as_str) == Some("tool_result") && b.get("content").is_some_and(Value::is_array)
         {
-            return message(block, provider, convert);
+            return message(block, provider, inline, convert);
         }
-        let url = url_of(b).filter(|u| !u.is_empty())?;
-        let mut out = match convert(url) {
+        let url = match b.get("source").filter(|s| inline && block["type"] == "image" && s["type"] == "base64") {
+            Some(held) => {
+                let text = |key: &str| held.get(key).and_then(Value::as_str).unwrap_or("");
+                Cow::Owned(format!("data:{};base64,{}", text("media_type"), text("data")))
+            }
+            None => Cow::Borrowed(url_of(b).filter(|u| !u.is_empty())?),
+        };
+        let mut out = match convert(&url) {
             Ok(None) => return None,
             Err(reason) => {
                 let kind = if provider == RESPONSES { "input_text" } else { "text" };
@@ -276,9 +284,9 @@ fn replace(
         Some(out)
     }
 
-    fn message(item: &Value, provider: &str, convert: Convert) -> Option<Value> {
+    fn message(item: &Value, provider: &str, inline: bool, convert: Convert) -> Option<Value> {
         let old = item["content"].as_array()?;
-        let new: Vec<Option<Value>> = old.iter().map(|b| part(b, provider, &mut *convert)).collect();
+        let new: Vec<Option<Value>> = old.iter().map(|b| part(b, provider, inline, &mut *convert)).collect();
         if new.iter().all(Option::is_none) {
             return None;
         }
@@ -292,7 +300,7 @@ fn replace(
     let from_user = |m: &Value| m.get("role").and_then(Value::as_str) == Some("user") && m["content"].is_array();
     let mut out: Option<Vec<Value>> = None;
     for (i, m) in items.iter().enumerate() {
-        if let Some(new) = from_user(m).then(|| message(m, provider, &mut *convert)).flatten() {
+        if let Some(new) = from_user(m).then(|| message(m, provider, inline, &mut *convert)).flatten() {
             out.get_or_insert_with(|| items.to_vec())[i] = new;
         }
     }
@@ -301,24 +309,43 @@ fn replace(
 
 /// The transcript with its local images copied into the session and named by their content; None when it has none.
 pub fn capture(items: &[Value], provider: &str, cfg: &Map<String, Value>, home: &Path) -> Option<Vec<Value>> {
+    replace(items, provider, false, &mut |url| freeze(url, cfg, home))
+}
+
+/// One message just written, with its attachments stored in the session as well: the picture itself is in no file that
+/// repeats the message.
+pub fn capture_attached(item: Value, provider: &str, cfg: &Map<String, Value>, home: &Path) -> Value {
+    let kept = replace(std::slice::from_ref(&item), provider, true, &mut |url| {
+        let Some((_, b64)) = url.strip_prefix("data:image/").and_then(|rest| rest.split_once(";base64,")) else {
+            return freeze(url, cfg, home);
+        };
+        let data = base64::engine::general_purpose::STANDARD.decode(b64).ok();
+        match data.filter(|d| d.len() as u64 <= MAX_BYTES && looks_complete(d)) {
+            Some(data) => store(home, &data).map(Some),
+            None => Err("invalid or oversized image attachment.".into()),
+        }
+    });
+    kept.and_then(|mut items| items.pop()).unwrap_or(item)
+}
+
+/// The name of the session's own copy of a local image; None for an address that is not local.
+fn freeze(url: &str, cfg: &Map<String, Value>, home: &Path) -> Result<Option<String>, Reason> {
     static SCHEME: OnceLock<Regex> = OnceLock::new();
     let scheme = SCHEME.get_or_init(|| Regex::new(r"^[a-zA-Z][a-zA-Z0-9+.-]*:").expect("valid regex"));
     let workdir = cfg.get("workdir").and_then(Value::as_str).filter(|w| !w.is_empty()).unwrap_or("/app");
     let cap = cfg.get("image_max_bytes").and_then(Value::as_i64).filter(|n| *n > 0);
     let limit = cap.map_or(MAX_BYTES, |n| MAX_BYTES.min(n as u64));
-    replace(items, provider, &mut |url| {
-        let local = url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
-        if !local && scheme.is_match(url) {
-            return Ok(None);
-        }
-        store(home, &local_data(url, Path::new(workdir), Some(home), limit)?).map(Some)
-    })
+    let local = url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+    if !local && scheme.is_match(url) {
+        return Ok(None);
+    }
+    store(home, &local_data(url, Path::new(workdir), Some(home), limit)?).map(Some)
 }
 
 /// The transcript as a request carries it: each snapshot's bytes in place of its name.
 pub fn outgoing<'a>(items: &'a [Value], provider: &str, home: &Path) -> Cow<'a, [Value]> {
     let mut encoded: HashMap<String, String> = HashMap::new();
-    let expanded = replace(items, provider, &mut |url| {
+    let expanded = replace(items, provider, false, &mut |url| {
         let Some(digest) = url.strip_prefix(PREFIX) else { return Ok(None) };
         if let Some(known) = encoded.get(url) {
             return Ok(Some(known.clone()));
@@ -387,6 +414,30 @@ mod tests {
         std::fs::rename(home.join("images"), base.path().join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(base.path().join("elsewhere"), home.join("images")).unwrap();
         assert_eq!(get(&home.join("images/pasted.png").to_string_lossy()).unwrap_err(), outside);
+    }
+
+    /// Each API's own image block: a picture it holds becomes the session's copy, and goes out as it was.
+    #[test]
+    fn an_attached_picture_is_kept_once_and_sent_as_it_was() {
+        use super::super::{images::image_part, providers};
+        let home = tempfile::tempdir().unwrap();
+        let name = format!("{PREFIX}{}", util::sha_hex(PNG));
+        for provider in [ANTHROPIC, RESPONSES, "openai-chat"] {
+            let api = providers::get(Some(provider)).unwrap();
+            let text = json!({"type": "input_text", "text": "look"});
+            let item = api.user(&[text.clone(), image_part(PNG).unwrap()]);
+            let kept = capture_attached(item.clone(), provider, &Map::new(), home.path());
+            assert!(kept.to_string().contains(&name) && !kept.to_string().contains("base64"), "{kept}");
+            assert_eq!(outgoing(&[kept], provider, home.path())[..], [item]);
+            // one that is cut short is left out with the reason, and its neighbours stay
+            let broken = api.user(&[text.clone(), image_part(&PNG[..40]).unwrap()]);
+            let kept = capture_attached(broken, provider, &Map::new(), home.path())["content"].clone();
+            assert_eq!(kept[0]["text"], "look");
+            assert_eq!(kept[1]["text"], "[harness] image not sent: invalid or oversized image attachment.");
+            let plain = api.user(&[text]);
+            assert_eq!(capture_attached(plain.clone(), provider, &Map::new(), home.path()), plain);
+        }
+        assert_eq!(std::fs::read_dir(home.path().join(DIRECTORY)).unwrap().count(), 1);
     }
 
     #[test]
