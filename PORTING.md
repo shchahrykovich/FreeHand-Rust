@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `6812004f612c3814039ad331217360b39c3680c0` (2026-12-26, version 0.2.0) |
+| Ported from commit | `13e420b8318f815d78f3e4255990063f1e96eb4e` (2026-12-27, version 0.2.0) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 6812004..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 6812004 Upstream -- src/freehand/runtime`
+2. `git log --oneline 13e420b..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 13e420b Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -102,25 +102,29 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Context block of the first message (environment, `AGENTS.md` or the first of the `instruction_fallbacks` files, `CLAUDE.md` by default, skills), project trust | ported |
 | Skills from `~/.agents/skills` (default profile only), `$FREEHAND_HOME/skills`, and the folders of a trusted project | ported |
 | Rewinds in a session's journal | respected by the Markdown export and by `freehand app`; making a rewind (and with it `Agent.cut_items`) is not ported |
-| Questions from the model (`request_user_input`), with and without waiting for the answer | ported in `freehand app` |
+| Questions from the model (`request_user_input`), with and without waiting for the answer | ported in `freehand app`: the model can wait later for a question it has asked (`request_id`) or add new ones (`append`); a question that nobody has begun to answer expires with the reply |
+| Going on from a model request that failed ("Try again"), also after a restart, without another message | `Agent::resume`; the button is in `freehand app` |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
-| Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (pin, rename, archive, delete, fork), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects` are shared with Python |
+| Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (rename a project; pin, rename, archive, delete, fork a conversation), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects`, `web_sidebar_limits` are shared with Python |
 
 ## What is not ported
 
 | Python feature | Python file | Note |
 | --- | --- | --- |
-| Questions from the model in the terminal (F2) | `tui.py`, `ui.py` | the terminal takes no input while the model works, so there, as in a headless run, the model does not get the tool `request_user_input` |
+| Questions from the model in the terminal (F2), and the answers shown there as an exchange | `tui.py`, `ui.py` | the terminal takes no input while the model works, so there, as in a headless run, the model does not get the tool `request_user_input` |
+| Taking back a message or an answer that the model has not read yet (an answer opens its question again) | `control.py`, `questions.py` (`reopen`), `web/app.js`, `ui.py` | a queued message stays queued; those a failed or stopped turn never took go back to the message box |
 | Additional folders for the `@` file completion (`/add-dir`, `/remove-dir`, setting `additional_directories`) | `session.py`, `inputs.py`, `ui.py`, `server.py` | there is no `@` completion; the setting is kept in `config.json` |
 | The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, Esc to stop, search, rewind, copying a mouse selection | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` draws only the input and its footer, and only between turns |
 | `@file` completion and image paths in a typed message, and the resizing of a large attached image to fit `image_max_bytes` | `inputs.py`, `attachments.py` | images still work when the model adds them to its transcript; the `image_max_bytes` setting, per connection and per model, is ported |
+| A preview of a Markdown block in a reply, and the menu of a file link (show in the folder, copy its path) | `web/md.js`, `web/app.js`, `server.py` | `freehand app` shows the block as source |
+| The JSON schema of `config.json` and the button that opens the file | `docs/config.schema.json`, `server.py` | a `$schema` key in the file is kept |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
-| Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
+| Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `session_search.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
 | Opening a long conversation with its recent turns only, and "Load earlier messages" for the rest | `control.py` (`HistoryIndex`), `export.py`, `server.py`, `web/app.js`, `web/timeline.js` | `freehand app` reads the journal itself and shows every turn at once: a conversation of 300 turns and 3000 commands opened in about 0.1 s (release build, 2026-12-18) |
 | A model of another saved connection: the connection menu, the search across connections, favorites and the source beside each model in the model menu of `freehand app`; the lists per connection of `/model` in the terminal; moving a running conversation to another connection. Also a choice made while the model works (shown as "High → Low (next turn)") | `connections.py` (`session_route`, `move_session`), `web/app.js`, `server.py`, `control.py`, `ui.py`, `tui.py` | the menu opens only between turns; both lists hold the models of the conversation's own connection; as in Python, a click on a model keeps the menu open for the effort |
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
 | `freehand web`, `acp`, `mcp` (with its browser sign-in, `mcp login`), `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `mcp_oauth.py`, `stats.py` | |
-| The daily check for a newer release and its notice in the terminal (setting `update_check`, `FREEHAND_NO_UPDATE_CHECK`) | `updates.py`, `ui.py` | it asks PyPI for the Python package and names `freehand update`; the port is updated with Homebrew |
+| The daily check for a newer release and its notice in the terminal (setting `update_check`, `FREEHAND_NO_UPDATE_CHECK`), automatic updates (setting `auto_update`) and `freehand update --rollback` | `updates.py`, `managed.py`, `pip_updates.py`, `tool_updates.py`, `ui.py` | they are for the Python package; the port is updated with Homebrew |
 | Snapshots and `/undo` | `snapshots.py` | deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
 | Native Windows (Git Bash, job objects, a console of its own, the desktop build) | `runtime/osutil.py`, `winpty.py`, `gitpaths.py`, `install.ps1`, `desktop/` | the port needs a Unix system |
 | Lifecycle hooks | `hooks.py` | |
@@ -153,4 +157,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
    connects to it again, because ureq takes no connected socket. Python uses the winning connection itself.
 7. The sidebar's full lists in `freehand app` are read from memory, not in pages, and the arrow keys do not move through
    them. Conversations outside a project stand under "No project", after the projects.
-8. The passing notices of `freehand app` appear at the top of the window. In Python they stand above the composer.
+8. Each group of questions has a card of its own in `freehand app`; Python turns the pages of all groups in one card.
+   The answer to a question the model waited for stands in its work, not as a message of the person.
+9. A project is renamed in a dialog in `freehand app`, in Python in its row of the sidebar.
+10. The passing notices of `freehand app` appear at the top of the window. In Python they stand above the composer.
