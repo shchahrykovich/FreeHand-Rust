@@ -238,7 +238,7 @@ impl Chat {
             self.conv = conv;
         }
         let dir = self.dir.clone().unwrap();
-        let mut agent = self.agent.take().ok_or("the session is not open")?;
+        let agent = self.agent.take().ok_or("the session is not open")?;
         let mut body = text.to_string();
         if self.fresh {
             let trusted = agent.cfg.get("project_instructions") != Some(&json!(false));
@@ -250,6 +250,36 @@ impl Chat {
             self.title = session::clip_title(text.lines().next().unwrap_or(""), 80);
         }
         self.conv.sent(text, false);
+        self.work(agent, notify, move |agent| agent.submit(&body, vec![], true));
+        Ok(())
+    }
+
+    /// The turn whose model request failed, while "Try again" can go on from it.
+    pub fn failed_turn(&self) -> Option<i64> {
+        let agent = self.agent.as_ref()?;
+        agent.meta.get("turn").and_then(Value::as_i64).filter(|turn| agent.can_resume(*turn))
+    }
+
+    /// "Try again": retry the request that failed at *turn* with the saved conversation. It adds no message, and a
+    /// second click is never queued as one.
+    pub fn resume(&mut self, turn: i64, notify: Notify) -> Result<(), String> {
+        let mut agent = self.agent.take().ok_or("This waits until the model is done.")?;
+        agent.sync(); // another window may have gone on with the session
+        if !agent.can_resume(turn) {
+            self.agent = Some(agent);
+            return Err("This failed request is no longer current.".into());
+        }
+        self.work(agent, notify, move |agent| agent.resume(turn));
+        Ok(())
+    }
+
+    /// Run a turn in a worker thread, which gives the agent back when it is over.
+    fn work(
+        &mut self,
+        mut agent: Agent,
+        notify: Notify,
+        turn: impl FnOnce(&mut Agent) -> Result<(String, String), TurnError> + Send + 'static,
+    ) {
         self.started = Some(util::now());
         self.notify = Some(notify.clone());
         self.questions.on_change(notify.clone());
@@ -263,12 +293,11 @@ impl Chat {
         self.shared = Some(agent.shared.clone());
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = agent.submit(&body, vec![], true);
+            let result = turn(&mut agent);
             agent.observer = None;
             let _ = tx.send(Msg::Done(Box::new(agent), result));
             notify();
         });
-        Ok(())
     }
 
     /// Stop the running turn; the command it runs is killed, and its questions are dismissed.

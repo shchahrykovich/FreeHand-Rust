@@ -219,6 +219,10 @@ impl Conversation {
                     c.end_work(ts);
                     c.entries.push(Entry::Note { text: "Interrupted".into(), error: false });
                 }
+                "turn_resume" => {
+                    c.resumed();
+                    turn_start = Some(ts);
+                }
                 "turn_end" | "finish" => {
                     c.end_work(ts);
                     let status = s(&ev, "status");
@@ -304,6 +308,14 @@ impl Conversation {
         self.streamed = false;
     }
 
+    /// "Try again" was taken up: the failure it answers is over.
+    fn resumed(&mut self) {
+        if matches!(self.entries.last(), Some(Entry::Note { error: true, .. })) {
+            self.entries.pop();
+        }
+        self.streamed = false;
+    }
+
     /// The person ran a command and shared its output.
     pub fn shared(&mut self, text: &str) {
         self.end_work(crate::util::now());
@@ -382,6 +394,7 @@ impl Conversation {
                 let text = format!("The context was not compacted: {}", s(data, "error"));
                 self.work(now).steps.push(Step::Event { text, warn: true });
             }
+            "turn_resume" => self.resumed(),
             "delivered" => {
                 self.end_work(now);
                 self.entries.push(Entry::User { text: s(data, "text").to_string(), queued: true, shared: false });

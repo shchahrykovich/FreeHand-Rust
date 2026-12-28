@@ -372,6 +372,11 @@ impl App {
                     }
                 }
                 Action::Stop => self.open[i].chat.stop(),
+                Action::Resume(turn) => {
+                    if let Err(e) = self.open[i].chat.resume(turn, self.notify.clone()) {
+                        self.say(e, true);
+                    }
+                }
                 Action::Model(m) => {
                     if let Err(e) = self.open[i].chat.set_model(&m) {
                         self.say(e, true);

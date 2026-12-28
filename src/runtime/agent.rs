@@ -523,6 +523,13 @@ pub trait UserInput: Send + Sync {
 
 pub type Observer = Box<dyn FnMut(&str, &Value) + Send>;
 
+/// What starts a turn.
+enum Submission<'a> {
+    Message(&'a str, Vec<Value>),
+    /// Retry the model call that failed at this turn, not a new message from the person.
+    Resume(i64),
+}
+
 /// The summary request of compaction: its own items, prompt, tools and settings over the agent's transports.
 struct SummaryInput {
     cfg: Map<String, Value>,
@@ -2470,6 +2477,18 @@ because waiting does not start a server"),
         self.submit_with(text, images, clear_cancel, true, Agent::interrupted)
     }
 
+    /// Whether the model call of *turn* failed and nothing has followed it.
+    pub fn can_resume(&self, turn: i64) -> bool {
+        let failed = self.meta.get("status").and_then(Value::as_str) == Some("error");
+        !self.items.is_empty() && failed && ival(&self.meta, "turn") == turn
+    }
+
+    /// Interactive: go on from the model call that failed at *turn*, with the conversation as it was saved and no new
+    /// message. Fails when another turn has begun since.
+    pub fn resume(&mut self, turn: i64) -> Result<(String, String), TurnError> {
+        self.locked_turn(Submission::Resume(turn), true, true, Agent::interrupted)
+    }
+
     /// `submit` for a caller that says whether a person is watching the turn, with a cleanup of its own for a stopped
     /// one.
     pub fn submit_with(
@@ -2480,9 +2499,19 @@ because waiting does not start a server"),
         interactive: bool,
         on_cancel: impl FnOnce(&mut Agent),
     ) -> Result<(String, String), TurnError> {
+        self.locked_turn(Submission::Message(text, images), clear_cancel, interactive, on_cancel)
+    }
+
+    fn locked_turn(
+        &mut self,
+        what: Submission,
+        clear_cancel: bool,
+        interactive: bool,
+        on_cancel: impl FnOnce(&mut Agent),
+    ) -> Result<(String, String), TurnError> {
         let _lock = self.session_lock()?;
         self.sync(); // first, so that a stop before the turn began tidies the session as it is
-        let result = self.submitted_turn(text, images, clear_cancel, interactive);
+        let result = self.submitted_turn(what, clear_cancel, interactive);
         if matches!(result, Err(TurnError::Cancelled)) {
             // Saved while the lock is still held: once it is free another process may start a turn, and a save from
             // here after that would put this process's older transcript over that turn's.
@@ -2493,8 +2522,7 @@ because waiting does not start a server"),
 
     fn submitted_turn(
         &mut self,
-        text: &str,
-        images: Vec<Value>,
+        what: Submission,
         clear_cancel: bool,
         interactive: bool,
     ) -> Result<(String, String), TurnError> {
@@ -2503,15 +2531,33 @@ because waiting does not start a server"),
         }
         self.check_cancel()?;
         self.load_transcript_if_edited("between turns");
-        self.flush_notes();
-        self.append_user(text, &images);
-        self.journal("user", json!({"text": text, "images": images.len()}));
+        match what {
+            // Another process may have advanced the session since the button was clicked.
+            Submission::Resume(turn) if !self.can_resume(turn) => {
+                return Err(TurnError::Io("This failed request is no longer current.".into()));
+            }
+            Submission::Resume(_) => {
+                self.flush_notes();
+                self.journal("turn_resume", json!({}));
+                self.observe("turn_resume", json!({}));
+            }
+            Submission::Message(text, images) => {
+                self.flush_notes();
+                self.append_user(text, &images);
+                self.journal("user", json!({"text": text, "images": images.len()}));
+            }
+        }
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true)?;
         if self.edited_pending {
             self.save_meta();
         }
-        let (mut status, summary) = self.run_turn(interactive)?;
+        let (mut status, summary) = match self.run_turn(interactive) {
+            // An error that is only shown disappears on reload. The history gets its kind, in the words of the Python
+            // code, never the text of an arbitrary error.
+            Err(TurnError::Io(_)) => ("error".into(), "The turn failed unexpectedly (OSError).".into()),
+            result => result?,
+        };
         if status == "done" {
             status = "replied".into(); // a headless follow-up still replies within a resumable session
         }
@@ -2624,7 +2670,8 @@ because waiting does not start a server"),
                     before.items.push(message); // it arrived while the forced summary was running
                 }
             }
-            if !pending.is_empty() && self.edited_pending {
+            // Once a message is shown as delivered, a failed request must be resumable even after a restart.
+            if !pending.is_empty() {
                 self.save_transcript(true)?;
                 self.save_meta();
             }

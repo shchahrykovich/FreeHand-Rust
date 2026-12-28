@@ -30,6 +30,8 @@ pub enum Action {
     /// Answers to a request of the model's, by its id; None skips it.
     Answer(String, Option<Vec<String>>),
     Stop,
+    /// "Try again" after the model request of this turn failed.
+    Resume(i64),
     Model(String),
     Effort(String),
     RefreshModels,
@@ -137,9 +139,13 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                         ui.add_space(12.0);
                     }
                     Entry::Note { text, error } => {
-                        ui.add_space(8.0);
-                        note(ui, text, *error, &p);
-                        ui.add_space(8.0);
+                        // only the newest failure can be tried again
+                        let failed = chat.failed_turn().filter(|_| *error && i + 1 == entries.len());
+                        ui.add_space(if *error { 12.0 } else { 8.0 });
+                        if note(ui, text, *error, failed.is_some(), &p) {
+                            actions.extend(failed.map(Action::Resume));
+                        }
+                        ui.add_space(if *error { 12.0 } else { 8.0 });
                     }
                 });
             }
@@ -160,21 +166,45 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
     });
 }
 
-/// How a turn ended (`.receipt`). Of a failure only the mark is red: a paragraph of red is hard to read.
-fn note(ui: &mut Ui, text: &str, error: bool, p: &Palette) {
-    let label = |color| egui::Label::new(RichText::new(text).font(theme::font(theme::S)).color(color)).wrap();
+/// How a turn ended (`.receipt`). A failure is the one line here the person must not miss: it is tinted as the retry
+/// before it was, in red, but its words stay the colour of text, since a paragraph of red is hard to read. With *again*
+/// it has a button "Try again"; true when that was clicked.
+fn note(ui: &mut Ui, text: &str, error: bool, again: bool, p: &Palette) -> bool {
+    const AGAIN: f32 = 78.0;
+    let label = |size, color| egui::Label::new(RichText::new(text).font(theme::font(size)).color(color)).wrap();
     if !error {
-        ui.add(label(p.faint));
-        return;
+        ui.add(label(theme::S, p.faint));
+        return false;
     }
-    ui.horizontal_top(|ui| {
+    let row = |ui: &mut Ui| {
         ui.spacing_mut().interact_size.y = 20.0;
-        alert_mark(ui, p.red);
-        ui.vertical(|ui| {
-            ui.add_space(2.0); // the text's line is 16 points high, the mark's 20
-            ui.add(label(p.soft));
-        });
-    });
+        ui.horizontal_top(|ui| {
+            alert_mark(ui, p.red);
+            let width = ui.available_width() - if again { AGAIN + 8.0 } else { 0.0 };
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.add_space(1.0); // the text's line is 18 points high, the mark's 20
+                ui.add(label(theme::M, p.ink));
+            });
+            again && again_button(ui, AGAIN, p)
+        })
+        .inner
+    };
+    tinted(p, p.red, 0.09).show(ui, row).inner
+}
+
+/// "Try again" at the end of a failure's box (`.receipt.err .again`); true when it was clicked.
+fn again_button(ui: &mut Ui, width: f32, p: &Palette) -> bool {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
+    if r.hovered() {
+        ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let edge = Stroke::new(1.0, p.ink.gamma_multiply(0.16));
+    ui.painter().rect_stroke(rect, theme::RADIUS_S, edge, egui::StrokeKind::Inside);
+    let font = theme::font_medium(theme::S);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Try again", font, p.ink);
+    r.on_hover_text("Continue from the last saved step").clicked()
 }
 
 /// A line about the work itself: a context edit, or a retry or a failed compaction (*warn*), tinted as the notice over
@@ -188,7 +218,7 @@ fn event(ui: &mut Ui, text: &str, warn: bool, p: &Palette) {
             ui.add(label(p.faint));
             return;
         }
-        tinted(p).show(ui, |ui| {
+        tinted(p, p.amber, 0.13).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 alert_mark(ui, p.amber);
                 ui.vertical(|ui| {
@@ -533,10 +563,11 @@ fn alert_mark(ui: &mut Ui, color: Color32) {
     icons::paint(ui, rect, "alert", 15.0, color);
 }
 
-/// The box of a warning (`#notice`, `.retry-status`): tinted, not outlined, so that it does not look like an input.
-fn tinted(p: &Palette) -> Frame {
+/// The box of a warning or a failure (`#notice`, `.retry-status`, `.receipt.err`): tinted, not outlined, so that it
+/// does not look like an input.
+fn tinted(p: &Palette, color: Color32, share: f32) -> Frame {
     Frame::new()
-        .fill(p.bg.lerp_to_gamma(p.amber, 0.13))
+        .fill(p.bg.lerp_to_gamma(color, share))
         .corner_radius(CornerRadius::same(theme::RADIUS_L))
         .inner_margin(Margin::symmetric(11, 7))
 }
@@ -570,7 +601,7 @@ fn notice(ui: &mut Ui, text: &str, link: &str, p: &Palette) -> bool {
             })
             .inner
         };
-        tinted(p).show(ui, row).inner
+        tinted(p, p.amber, 0.13).show(ui, row).inner
     })
     .inner
 }
@@ -987,9 +1018,22 @@ mod tests {
     #[test]
     fn a_failed_turn_and_a_retry_have_a_mark_and_calm_text() {
         let p = theme::palette(true);
-        let failed = painted(760.0, |ui| note(ui, "HTTP 401", true, &p));
-        assert_eq!(text_color(&failed, "HTTP 401"), p.soft);
-        let stopped = painted(760.0, |ui| note(ui, "Interrupted", false, &p));
+        let failure = |text: &str, again: bool| {
+            painted(400.0, |ui| {
+                note(ui, text, true, again, &p);
+            })
+        };
+        let failed = failure("HTTP 401", false);
+        assert_eq!(text_color(&failed, "HTTP 401"), p.ink);
+        let area = filled(&failed, p.bg.lerp_to_gamma(p.red, 0.09));
+        assert!(area.width() <= 400.5, "{area:?}");
+        let long = failure(&"HTTP 502 from the service ".repeat(12), true);
+        assert_eq!(text_color(&long, "Try again"), p.ink);
+        let area = filled(&long, p.bg.lerp_to_gamma(p.red, 0.09));
+        assert!(area.right() <= 400.5 && area.height() > 60.0, "the reason wraps beside the button: {area:?}");
+        let stopped = painted(760.0, |ui| {
+            note(ui, "Interrupted", false, false, &p);
+        });
         assert_eq!(text_color(&stopped, "Interrupted"), p.faint);
         let retry = painted(760.0, |ui| event(ui, "HTTP 500; retrying in 2s", true, &p));
         assert_eq!(text_color(&retry, "HTTP 500"), p.ink);

@@ -1721,3 +1721,103 @@ fn reasoning_the_api_removed_is_not_sent_again() {
         assert!(journal_kinds(&root).contains(&"input_transformations".to_string()));
     }
 }
+
+fn saved_meta(root: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(root.join(".state/meta.json")).unwrap()).unwrap()
+}
+
+/// What the person said in a Responses request, in order.
+fn asked_in(req: &Req) -> Vec<String> {
+    let input = req.body["input"].as_array().unwrap();
+    let said = input.iter().filter(|i| i["role"] == "user").map(|i| i["content"][0]["text"].as_str().unwrap());
+    said.map(str::to_string).collect()
+}
+
+#[test]
+fn a_message_delivered_to_a_request_that_fails_is_on_disk() {
+    // Upstream #1150: it was shown as delivered, and gone after a restart.
+    let fake = serve(vec![Reply::Status(401, r#"{"error": {"message": "bad key"}}"#.into())]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.shared.queue_message("include the report", vec![]);
+    assert_eq!(a.submit("check this", vec![], true).unwrap().0, "error");
+    assert_eq!(said_by_the_person(&root), ["check this", "include the report"]);
+}
+
+#[test]
+fn a_turn_that_cannot_be_saved_ends_with_an_error_in_the_history() {
+    // Upstream #1152: the error was shown once, and the session still said that the turn was running.
+    let fake =
+        serve(vec![responses_call("c1", "rm ../session/transcript.json && mkdir -p ../session/transcript.json/x")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    let (status, summary) = a.submit("go", vec![], true).expect("a turn that began ends with a status");
+    assert_eq!((status.as_str(), summary.as_str()), ("error", "The turn failed unexpectedly (OSError)."));
+    let meta = saved_meta(&root);
+    assert_eq!((&meta["status"], &meta["finish_summary"]), (&json!("error"), &json!(summary)));
+    let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+    let end: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!((&end["kind"], &end["turn"], &end["summary"]), (&json!("turn_end"), &json!(1), &json!(summary)));
+}
+
+#[test]
+fn a_failed_request_is_resumed_after_a_restart_without_another_message() {
+    // Upstream #1150.
+    let failure = || Reply::Status(401, r#"{"error": {"message": "bad key"}}"#.into());
+    let fake = serve(vec![responses_call("c1", "echo once >> ran"), failure(), responses_text("Recovered.")]);
+    let (tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("check this", vec![], true).unwrap().0, "error");
+    let turn = a.meta["turn"].as_i64().unwrap();
+    assert_eq!(turn, 2);
+
+    let mut reopened = agent(&root);
+    reopened.start().unwrap();
+    assert!(!reopened.can_resume(1) && reopened.can_resume(turn));
+    assert_eq!(reopened.resume(turn).unwrap(), ("replied".to_string(), "Recovered.".to_string()));
+    let refused = |r: Result<(String, String), TurnError>| {
+        assert!(matches!(r, Err(TurnError::Io(m)) if m == "This failed request is no longer current."));
+    };
+    refused(reopened.resume(turn));
+    refused(a.resume(turn)); // the first window has not seen yet that the other one went on
+    assert_eq!(saved_meta(&root)["status"], "idle", "a refused resume leaves the outcome of the last turn");
+
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[1].body["input"], reqs[2].body["input"], "the same request, with the command's result");
+    assert_eq!(asked_in(&reqs[2]), ["check this"]);
+    assert_eq!(std::fs::read_to_string(tmp.path().join("work/ran")).unwrap(), "once\n");
+    let kinds = journal_kinds(&root);
+    assert_eq!(kinds.iter().filter(|k| *k == "user").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| *k == "turn_resume").count(), 1);
+}
+
+/// A Messages stream that breaks off in the middle of its text.
+fn cut_anthropic_reply() -> Reply {
+    let Reply::Sse(whole) = anthropic_reply(&[json!({"type": "text", "text": "partial"})], "end_turn") else {
+        unreachable!()
+    };
+    Reply::Sse(whole.split("data: {\"type\":\"content_block_stop\"").next().unwrap().to_string())
+}
+
+#[test]
+fn an_anthropic_stream_cut_after_a_tool_call_is_retried_without_running_it_again() {
+    // Upstream #1152: the port reads the stream itself, so this holds without the fix the SDK needed.
+    let text = |t: &str| anthropic_reply(&[json!({"type": "text", "text": t})], "end_turn");
+    let ran = anthropic_reply(&[bash_use(1, "echo once >> ran")], "tool_use");
+    let fake = serve(vec![ran, cut_anthropic_reply(), text("done")]);
+    let config = json!({"model": "claude-opus-5-5", "provider": "anthropic", "api_base": fake.base,
+        "request_max_retries": 0, "stream_max_retries": 1});
+    let (tmp, root) = session(&fake, config, "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("start", vec![], true).unwrap(), ("replied".to_string(), "done".to_string()));
+    let reqs = fake.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[1].body, reqs[2].body);
+    assert_eq!(std::fs::read_to_string(tmp.path().join("work/ran")).unwrap(), "once\n");
+    assert!(!json!(transcript(&root)).to_string().contains("partial"));
+}

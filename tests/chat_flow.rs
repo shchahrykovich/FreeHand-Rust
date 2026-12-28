@@ -160,6 +160,36 @@ fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
     assert_eq!(info["interactive"], json!(true));
 }
 
+#[test]
+fn try_again_goes_on_from_the_failed_request_without_another_message() {
+    // Upstream #1150.
+    let failure = Reply::Status(401, r#"{"error": {"message": "bad key"}}"#.into());
+    let fake = serve(vec![responses_call("c1", "echo hi"), failure, late(&[]), responses_text("Recovered.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    assert_eq!(chat.failed_turn(), None);
+    chat.send("check this", nothing()).unwrap();
+    assert_eq!(chat.failed_turn(), None, "it is at work");
+    wait(&mut chat);
+    assert!(matches!(chat.conv.entries.last(), Some(Entry::Note { error: true, .. })), "{:?}", chat.conv.entries);
+    let turn = chat.failed_turn().expect("a failed request can be tried again");
+    let dir = chat.dir.clone().unwrap();
+    assert_eq!(Chat::open(&dir).unwrap().failed_turn(), Some(turn), "after a restart too");
+
+    chat.resume(turn, nothing()).unwrap();
+    assert!(chat.resume(turn, nothing()).is_err() && chat.queued.is_empty(), "a second click is not a message");
+    wait(&mut chat);
+    assert_eq!(chat.conv.entries.last(), Some(&Entry::Reply("Recovered.".into())));
+    assert_eq!(chat.failed_turn(), None);
+    assert!(chat.resume(turn, nothing()).unwrap_err().contains("no longer current"));
+    let e = &chat.conv.entries;
+    assert!(!e.iter().any(|e| matches!(e, Entry::Note { .. })), "the failure is over: {e:?}");
+    assert_eq!(e.iter().filter(|e| matches!(e, Entry::User { .. })).count(), 1);
+    let records: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("messages.json")).unwrap()).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 1, "no message to rewind to was added");
+    let last = fake.requests.lock().unwrap().last().unwrap().body["input"].to_string();
+    assert!(last.contains("hi\\n[exit 0"), "the finished command is not run again: {last}");
+}
+
 const PING: &str = ": keep-alive\n\n";
 
 /// A reply that takes a moment and then ends as this event stream.
