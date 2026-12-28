@@ -50,14 +50,16 @@ pub fn cards(ui: &mut Ui, chat: &Chat, actions: &mut Vec<Action>) {
     egui::ScrollArea::vertical().id_salt("questions").max_height(max).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, request) in requests.iter().enumerate() {
-            ui.push_id(&request.id, |ui| card(ui, request, i == 0, chat.busy(), actions, &p));
+            let drafted = ui.push_id(&request.id, |ui| card(ui, request, i == 0, chat.busy(), actions, &p)).inner;
+            chat.questions.draft(&request.id, drafted);
             ui.add_space(6.0);
         }
     });
     ui.add_space(2.0);
 }
 
-fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut Vec<Action>, p: &Palette) {
+/// One request; true when the person has begun to answer it.
+fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut Vec<Action>, p: &Palette) -> bool {
     let id = Id::unique(("question", &request.id));
     let mut state = ui.ctx().data(|d| d.get_temp::<Card>(id)).unwrap_or_else(|| Card::new(request, first));
     let count = request.questions.len();
@@ -107,7 +109,9 @@ fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut V
             });
         });
     });
+    let drafted = (0..count).any(|i| !state.answer(request, i).is_empty());
     ui.ctx().data_mut(|d| d.insert_temp(id, state));
+    drafted
 }
 
 /// The question, which folds the card, and "‹ 1 / 2 ›" when there are several.
@@ -308,6 +312,32 @@ mod tests {
         s.frame(vec![egui::Event::Text(" demo.json ".into())]);
         s.key(Key::Enter);
         assert_eq!(s.actions, [Action::Answer("a".into(), Some(vec!["JSON".into(), "demo.json".into()]))]);
+    }
+
+    #[test]
+    fn a_card_with_an_answer_begun_outlives_the_turn() {
+        // Upstream #1156: only what the person has begun to answer is kept when the model goes on without them.
+        let shared = crate::runtime::agent::Shared::default();
+        let mut s = Screen::new(vec![]);
+        let ask = |s: &Screen| {
+            let args = serde_json::json!({"questions": [{"title": "Format?", "options": ["CSV"]}]});
+            crate::runtime::agent::UserInput::call(&*s.chat.questions, &args, &shared).unwrap();
+        };
+        ask(&s);
+        s.frame(vec![]);
+        s.frame(vec![]);
+        s.click("CSV");
+        s.chat.questions.finish_turn(true);
+        s.frame(vec![]);
+        assert!(s.shows("Format?"), "{:?}", s.texts);
+        s.chat.questions.clear();
+        ask(&s);
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert!(s.shows("Format?"));
+        s.chat.questions.finish_turn(true);
+        s.frame(vec![]);
+        assert!(!s.shows("Format?"), "{:?}", s.texts);
     }
 
     #[test]

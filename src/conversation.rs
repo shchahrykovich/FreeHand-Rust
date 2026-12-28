@@ -11,6 +11,7 @@ use crate::render::{compaction_note, edit_note, viewed_note};
 use crate::session;
 use crate::util::truthy;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Lines of a command's output kept for display; the full output stays in log/outputs/.
@@ -75,11 +76,7 @@ pub enum Step {
     Event { text: String, warn: bool },
 }
 
-/// The step of a tool call that has just started.
-fn tool_step(name: &str, args: &Value) -> Step {
-    if name == questions::TOOL {
-        return Step::Question { title: questions::titles(args), answer: String::new(), status: None };
-    }
+fn tool_step(args: &Value) -> Step {
     Step::Command {
         description: s(args, "description").to_string(),
         command: s(args, "command").to_string(),
@@ -151,6 +148,8 @@ pub struct Conversation {
     replying: bool,
     /// Reasoning summary text that has not ended yet.
     thinking: String,
+    /// The questions of each request that went on without waiting. A later call that waits for one names only its id.
+    asked: HashMap<String, String>,
     /// The running turn streamed reply text (a reply sent whole is added when the turn ends).
     streamed: bool,
 }
@@ -190,7 +189,8 @@ impl Conversation {
                 }
                 "tool_call" => {
                     let args: Value = serde_json::from_str(s(&ev, "args")).unwrap_or(Value::Null);
-                    c.work(turn_start.take().unwrap_or(ts)).steps.push(tool_step(s(&ev, "tool"), &args));
+                    let step = c.tool_step(s(&ev, "tool"), &args);
+                    c.work(turn_start.take().unwrap_or(ts)).steps.push(step);
                 }
                 "tool_result" if s(&ev, "tool") == questions::TOOL => c.finish_question(s(&ev, "result")),
                 "tool_error" if s(&ev, "tool") == questions::TOOL => c.finish_question(s(&ev, "error")),
@@ -247,6 +247,15 @@ impl Conversation {
         c
     }
 
+    /// The step of a tool call that has just started.
+    fn tool_step(&self, name: &str, args: &Value) -> Step {
+        if name == questions::TOOL {
+            let title = self.asked.get(s(args, "request_id")).cloned().unwrap_or_else(|| questions::titles(args));
+            return Step::Question { title, answer: String::new(), status: None };
+        }
+        tool_step(args)
+    }
+
     /// The open work block, started now when the last entry is not one.
     fn work(&mut self, started: f64) -> &mut Work {
         if !matches!(self.entries.last(), Some(Entry::Work(w)) if w.ended.is_none()) {
@@ -271,7 +280,10 @@ impl Conversation {
     fn finish_question(&mut self, result: &str) {
         if let Some(Entry::Work(w)) = self.entries.last_mut() {
             for step in w.steps.iter_mut().rev() {
-                if let Step::Question { answer, status: st @ None, .. } = step {
+                if let Step::Question { title, answer, status: st @ None } = step {
+                    if let Some(id) = questions::pending_id(result) {
+                        self.asked.insert(id, title.clone());
+                    }
                     let (status, text) = questions::receipt(result);
                     *answer = text;
                     *st = Some(status.into());
@@ -361,7 +373,8 @@ impl Conversation {
             "tool_start" => {
                 self.end_thought(now);
                 self.replying = false;
-                self.work(now).steps.push(tool_step(s(data, "name"), &data["args"]));
+                let step = self.tool_step(s(data, "name"), &data["args"]);
+                self.work(now).steps.push(step);
             }
             "tool_end" => {
                 let result = data.get("result").and_then(Value::as_str).unwrap_or("");

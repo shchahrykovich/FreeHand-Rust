@@ -392,6 +392,7 @@ impl Chat {
                         }
                         Err(e) => self.conv.finished("error", &e.to_string(), now),
                     }
+                    self.questions.finish_turn(replied);
                     // messages the runtime did not deliver before the turn ended are sent as the next turn
                     self.cfg = agent.cfg.clone();
                     self.status = render::status_text(&agent);

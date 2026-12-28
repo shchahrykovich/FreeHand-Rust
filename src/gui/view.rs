@@ -270,7 +270,23 @@ fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
     let shown = if mono { clip_lines(text, 20) } else { text.to_string() };
     let mut job = LayoutJob::default();
     job.wrap.max_width = ui.available_width() * share - 2.0 * PAD.x;
-    job.append(&shown, 0.0, TextFormat { font_id: font, color: p.ink, line_height, ..Default::default() });
+    let words = TextFormat { font_id: font, color: p.ink, line_height, ..Default::default() };
+    match crate::questions::late_answers(text).filter(|_| !mono) {
+        // The model reads the message as it was sent; the person sees each question in small print over the answer.
+        Some(pairs) => {
+            let small = TextFormat::simple(theme::font(theme::S), p.muted);
+            for (i, (question, answer)) in pairs.into_iter().enumerate() {
+                if !question.is_empty() {
+                    let line_height = Some(if i > 0 { 28.0 } else { 18.0 });
+                    let gap = if i > 0 { "\n" } else { "" };
+                    let format = TextFormat { line_height, valign: Align::BOTTOM, ..small.clone() };
+                    job.append(&format!("{gap}{question}\n"), 0.0, format);
+                }
+                job.append(answer, 0.0, words.clone());
+            }
+        }
+        None => job.append(&shown, 0.0, words),
+    }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     right(ui, galley.size().x + 2.0 * PAD.x, &mut |ui| {
         let bubble = Frame::new()
@@ -1060,6 +1076,21 @@ mod tests {
         assert!(long.height() > short.height(), "long text wraps");
         let narrow = bubble(500.0, &words);
         assert!(narrow.width() > 0.8 * 500.0 && narrow.width() <= 0.92 * 500.0 + 0.5, "{narrow:?}");
+    }
+
+    #[test]
+    fn a_late_answer_shows_the_questions_over_the_answers() {
+        let p = theme::palette(true);
+        let shapes =
+            painted(760.0, |ui| user(ui, "Reply to 0123456789ab:\nFormat?\nCSV\nName?\na.csv", None, false, &p));
+        let shown = shapes.iter().find_map(|s| match s {
+            egui::Shape::Text(t) => Some(t.galley.clone()),
+            _ => None,
+        });
+        let shown = shown.unwrap();
+        assert_eq!(shown.text(), "Format?\nCSV\nName?\na.csv");
+        let colors: Vec<Color32> = shown.job.sections.iter().map(|s| s.format.color).collect();
+        assert_eq!(colors, [p.muted, p.ink, p.muted, p.ink]);
     }
 
     #[test]

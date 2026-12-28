@@ -270,6 +270,16 @@ fn ask(extra: Value) -> Reply {
     ]))
 }
 
+/// A reply that comes a moment after its request.
+fn late_text(text: &str) -> Reply {
+    let content = json!([{"type": "output_text", "text": text}]);
+    late(&[
+        json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "message", "id": "m", "role": "assistant", "content": content}}),
+        json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}}),
+    ])
+}
+
 /// Wait until the model has asked, and return the request's id.
 fn asked(chat: &mut Chat) -> String {
     let t0 = Instant::now();
@@ -301,11 +311,13 @@ fn texts(values: &[&str]) -> Option<Vec<String>> {
 
 #[test]
 fn a_question_does_not_stop_the_model_and_a_late_answer_is_a_new_message() {
-    let fake = serve(vec![ask(json!({})), responses_text("Exporter ready."), responses_text("Using CSV.")]);
+    let fake = serve(vec![ask(json!({})), late_text("Exporter ready."), responses_text("Using CSV.")]);
     let (_work, mut chat) = new_chat(&fake);
     chat.send("Add export", nothing()).unwrap();
-    wait(&mut chat);
     let id = asked(&mut chat);
+    chat.questions.draft(&id, true);
+    wait(&mut chat);
+    assert_eq!(chat.questions.pending().len(), 1, "a request with a draft outlives its turn");
     assert_eq!(ask_result(&fake), format!("{{\"status\": \"pending\", \"request_id\": \"{id}\"}}"));
     let first = fake.requests.lock().unwrap()[0].clone();
     assert_eq!(tool_names(&first), ["bash", "request_user_input"]);
@@ -332,6 +344,53 @@ fn a_question_does_not_stop_the_model_and_a_late_answer_is_a_new_message() {
     assert_eq!(w.steps, [step]);
     let again = Chat::open(&chat.dir.clone().unwrap()).unwrap();
     assert_eq!(untimed(&again.conv.entries), untimed(e), "the journal has it too");
+}
+
+#[test]
+fn a_question_nobody_began_to_answer_expires_with_the_reply() {
+    // Upstream #1156: the model went on without it, and its card stayed for a decision already taken.
+    let fake = serve(vec![ask(json!({})), late_text("I took CSV."), responses_text("OK")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    let id = asked(&mut chat);
+    wait(&mut chat);
+    assert!(chat.questions.pending().is_empty());
+    assert!(chat.answer(&id, texts(&["CSV", "a.csv"]), nothing()).unwrap_err().contains("no longer pending"));
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_question_stays_open_when_the_request_after_it_fails() {
+    let failure = Reply::Status(401, r#"{"error": {"message": "bad key"}}"#.into());
+    let fake = serve(vec![ask(json!({})), failure]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    wait(&mut chat);
+    assert!(chat.failed_turn().is_some());
+    assert_eq!(chat.questions.pending().len(), 1);
+}
+
+#[test]
+fn a_call_that_waits_for_an_open_question_shows_its_titles() {
+    let fake = serve(vec![ask(json!({})), ask(json!({})), responses_text("Done.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    chat.send("Add export", nothing()).unwrap();
+    wait(&mut chat);
+    let Entry::Work(w) = &chat.conv.entries[1] else { panic!("{:?}", chat.conv.entries) };
+    let status = |s: &Step| match s {
+        Step::Question { status, .. } => status.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(w.steps.iter().map(status).collect::<Vec<_>>(), ["Asked", "Pending"], "it is not asked twice");
+    let mut conv = freehand::conversation::Conversation::default();
+    let mut call = |args: Value, result: &str| {
+        conv.apply("tool_start", &json!({"name": "request_user_input", "args": args}), 1.0);
+        conv.apply("tool_end", &json!({"name": "request_user_input", "result": result}), 2.0);
+    };
+    call(json!({"questions": [{"title": "A?"}, {"title": "B?"}]}), r#"{"status": "pending", "request_id": "x1"}"#);
+    call(json!({"request_id": "x1", "wait": true}), r#"{"status": "skipped", "request_id": "x1"}"#);
+    let Entry::Work(w) = &conv.entries[0] else { panic!("{:?}", conv.entries) };
+    assert!(w.steps.iter().all(|s| matches!(s, Step::Question { title, .. } if title == "A? · B?")), "{:?}", w.steps);
 }
 
 #[test]
