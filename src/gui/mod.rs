@@ -68,9 +68,24 @@ struct Open {
 
 enum Dialog {
     Settings,
-    Rename { dir: PathBuf, text: String },
-    Trust { cwd: PathBuf, message: String },
-    Delete { dir: PathBuf, title: String },
+    Rename {
+        dir: PathBuf,
+        text: String,
+    },
+    /// A project's folder, its name on the sidebar now, and the one being typed.
+    RenameProject {
+        path: PathBuf,
+        name: String,
+        text: String,
+    },
+    Trust {
+        cwd: PathBuf,
+        message: String,
+    },
+    Delete {
+        dir: PathBuf,
+        title: String,
+    },
 }
 
 struct Toast {
@@ -205,6 +220,9 @@ impl App {
 
     fn refresh(&mut self) {
         self.sessions = session::all_sessions();
+        // the Python window or an editor may have changed the sidebar's settings
+        let store::Settings { projects, limits, .. } = store::Settings::load();
+        (self.settings.projects, self.settings.limits) = (projects, limits);
         self.refreshed = util::now();
     }
 
@@ -520,7 +538,7 @@ impl App {
             if let Some(b) = &browse {
                 let sessions = match &b.list {
                     List::Projects => {
-                        let found: Vec<_> = projects.iter().filter(|g| store::matches(&g.name, &b.query)).collect();
+                        let found: Vec<_> = projects.iter().filter(|g| store::project_matches(g, &b.query)).collect();
                         if !found.is_empty() {
                             period_head(ui, "Recently active", p);
                         }
@@ -574,7 +592,8 @@ impl App {
             }
             // a search shows all it finds; otherwise the lists are short
             let limit = |n: usize| if query.is_empty() { n } else { usize::MAX };
-            let shown = store::recent(&projects, limit(store::RECENT_PROJECTS), |g| g.path == shown_cwd);
+            let limits = self.settings.limits;
+            let shown = store::recent(&projects, limit(limits.projects), |g| g.path == shown_cwd);
             let more_projects = shown.len() < projects.len();
             let last_project = shown.len();
             let groups: Vec<&store::Project> = shown.into_iter().chain(&loose_group).collect();
@@ -600,8 +619,8 @@ impl App {
                 }
                 if !folded {
                     let (list, n) = match &g.path {
-                        Some(path) => (List::Sessions(path.clone(), g.name.clone()), store::RECENT_SESSIONS),
-                        None => (List::Conversations, store::RECENT_CONVERSATIONS),
+                        Some(path) => (List::Sessions(path.clone(), g.name.clone()), limits.sessions),
+                        None => (List::Conversations, limits.conversations),
                     };
                     let rows = store::recent(&g.sessions, limit(n), |r| current.as_ref() == Some(&r.dir));
                     for r in &rows {
@@ -665,9 +684,27 @@ impl App {
                 }
                 self.settings = store::Settings::load();
             }
+            Some(Click::RenameProject(path, name)) => {
+                self.dialog = Some(Dialog::RenameProject { path, text: name.clone(), name });
+            }
             Some(Click::Settings) => self.open_settings(),
             Some(Click::Menu(dir, title, what)) => self.session_action(&dir, &title, what),
             None => {}
+        }
+    }
+
+    fn rename_project(&mut self, path: &Path, name: &str) {
+        if let Err(e) = store::rename_project(path, name) {
+            self.say(e, true);
+        }
+        self.refresh();
+        let shown = store::project_name(&self.sessions, &self.settings.projects, path);
+        for b in &mut self.browse {
+            if let List::Sessions(folder, title) = &mut b.list {
+                if folder == path {
+                    title.clone_from(&shown);
+                }
+            }
         }
     }
 
@@ -708,7 +745,7 @@ impl App {
         let project = if chat.is_loose() || !chat.project {
             String::new()
         } else {
-            chat.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            store::project_name(&self.sessions, &self.settings.projects, &chat.cwd)
         };
         let started = chat.dir.is_some();
         let title = if chat.title.is_empty() { "New conversation".to_string() } else { chat.title.clone() };
@@ -787,7 +824,7 @@ impl App {
         let name = if loose {
             "no project".to_string()
         } else {
-            chat.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            store::project_name(&self.sessions, &self.settings.projects, &chat.cwd)
         };
         let lead = ui.fonts_mut(|f| f.layout_no_wrap("Work in ".into(), theme::font(theme::L), p.muted));
         let bold = ui.fonts_mut(|f| f.layout_no_wrap(name, theme::font_semibold(theme::L), p.ink));
@@ -901,6 +938,34 @@ impl App {
                     keep = false;
                 }
                 Dialog::Rename { dir, text }
+            }
+            Dialog::RenameProject { path, name, mut text } => {
+                let r = modal.show(&ctx, |ui| {
+                    ui.set_width(436.0);
+                    title(ui, "Rename the project", p);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text(RichText::new("Use folder name").color(p.faint))
+                            .font(theme::font(theme::L))
+                            .margin(Margin::symmetric(10, 7))
+                            .desired_width(f32::INFINITY),
+                    );
+                    edit.request_focus();
+                    ui.add_space(8.0);
+                    body(ui, "Only the name on the sidebar changes. The folder keeps its own.", p);
+                    ui.add_space(16.0);
+                    button_row(ui, |ui| {
+                        let save = button(ui, "Rename", true, p) || ui.input(|i| i.key_pressed(Key::Enter));
+                        keep = !save && !button(ui, "Cancel", false, p);
+                        if save && text.trim() != name {
+                            self.rename_project(&path, &text);
+                        }
+                    });
+                });
+                if r.should_close() {
+                    keep = false;
+                }
+                Dialog::RenameProject { path, name, text }
             }
             Dialog::Delete { dir, title: name } => {
                 let r = modal.show(&ctx, |ui| {
@@ -1253,6 +1318,8 @@ enum Click {
     New(Option<PathBuf>),
     AddFolder,
     Remove(PathBuf),
+    /// A project's folder and its name on the sidebar.
+    RenameProject(PathBuf, String),
     Settings,
     Menu(PathBuf, String, MenuItem),
     Browse(List),
@@ -1262,6 +1329,7 @@ enum Click {
 enum HeadClick {
     Toggle,
     New,
+    Rename,
     Reveal,
     Remove,
 }
@@ -1271,6 +1339,7 @@ fn head_click(what: HeadClick, g: &store::Project) -> Option<Click> {
     match what {
         HeadClick::Toggle => None,
         HeadClick::New => Some(Click::New(g.path.clone())),
+        HeadClick::Rename => g.path.clone().map(|path| Click::RenameProject(path, g.name.clone())),
         HeadClick::Reveal => {
             if let Some(path) = &g.path {
                 reveal(path);
@@ -1460,6 +1529,10 @@ fn project_head(ui: &mut Ui, g: &store::Project, look: HeadLook, i: usize, p: &P
                 out = Some(HeadClick::New);
                 ui.close();
             }
+            if !g.missing && view::menu_row(ui, "Rename…", false, p.ink).clicked() {
+                out = Some(HeadClick::Rename);
+                ui.close();
+            }
             if view::menu_row(ui, "Show in Finder", false, p.ink).clicked() {
                 out = Some(HeadClick::Reveal);
                 ui.close();
@@ -1498,10 +1571,16 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
     } else if s.draft {
         icons::paint(ui, Rect::from_center_size(dot, egui::vec2(12.0, 12.0)), "pencil", 12.0, p.muted);
     }
+    // a label in the time's place: the conversation goes nowhere until its questions are answered
+    let asks = (s.questions > 0 && !s.current && !hot).then(|| {
+        let text = if s.questions > 1 { format!("{} to answer", s.questions) } else { "To answer".into() };
+        ui.fonts_mut(|f| f.layout_no_wrap(text, theme::font_medium(theme::XS), p.pink))
+    });
+    let side = asks.as_ref().map_or(44.0, |g| g.size().x + 14.0 + 8.0 + 8.0);
     let title = if row.title.is_empty() { "New conversation" } else { row.title.as_str() };
     let (font, color) = if s.current { (theme::font_medium(theme::M), p.ink) } else { (theme::font(theme::M), p.soft) };
     let job = egui::text::LayoutJob {
-        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0 - 44.0),
+        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0 - side),
         ..egui::text::LayoutJob::single_section(title.to_string(), egui::TextFormat::simple(font, color))
     };
     let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -1517,13 +1596,15 @@ fn session_row(ui: &mut Ui, row: &store::Row, s: RowState, now: f64, p: &Palette
                 out = Some(Click::Menu(row.dir.clone(), row.title.clone(), item));
             }
         });
+    } else if let Some(galley) = asks {
+        let size = egui::vec2(galley.size().x + 14.0, 18.0);
+        let label = Rect::from_min_size(egui::pos2(rect.right() - 8.0 - size.x, cy - size.y / 2.0), size);
+        ui.painter().rect_filled(label, size.y / 2.0, p.pink.gamma_multiply(if p.dark { 0.16 } else { 0.12 }));
+        ui.painter().galley(label.center() - galley.size() / 2.0, galley, p.pink);
     } else {
-        let (text, color) = match s.questions {
-            n if n > 0 && !s.current => (format!("{n} ?"), p.muted),
-            _ => (store::age(now, row.asked), p.faint),
-        };
         let at = egui::pos2(rect.right() - 8.0, cy);
-        ui.painter().text(at, egui::Align2::RIGHT_CENTER, text, theme::font(theme::S), color);
+        let age = store::age(now, row.asked);
+        ui.painter().text(at, egui::Align2::RIGHT_CENTER, age, theme::font(theme::S), p.faint);
     }
     if out.is_none() && r.clicked() {
         out = Some(Click::Open(row.dir.clone()));
@@ -2012,6 +2093,8 @@ mod tests {
     #[test]
     fn the_sidebar_is_short_and_its_full_lists_open_in_place_and_go_back() {
         session::tests::with_home(|home| {
+            let limits = json!({"conversations": 3, "sessions": 6, "projects": 4});
+            session::save_setting("web_sidebar_limits", limits).unwrap();
             let now = util::now();
             let add = |id: String, project: Option<PathBuf>, title: String, ago: f64| {
                 let d = home.join("sessions").join(id);
@@ -2062,7 +2145,44 @@ mod tests {
             assert_eq!((side.count("folder"), side.count("chat ")), (4, 3), "{:?}", side.texts);
             // folder5 is not among the first four, but the open conversation is in it
             assert!(side.shows("folder5") && side.shows("task 5.7") && side.shows("View all sessions"));
+
+            session::save_setting("web_sidebar_limits", json!({"projects": 2, "sessions": 0})).unwrap();
+            side.app.refresh();
+            side.frame(vec![]);
+            assert_eq!((side.count("folder"), side.count("chat ")), (2, 5), "{:?}", side.texts);
+            assert_eq!(side.count("task 5."), 8, "a list without a valid limit shows eight");
+
+            side.app.rename_project(&home.join("folder5"), "Alpha");
+            side.frame(vec![]);
+            assert!(side.shows("Alpha") && !side.shows("folder5"), "{:?}", side.texts);
         });
+    }
+
+    #[test]
+    fn a_conversation_with_questions_has_a_label_in_the_place_of_its_age() {
+        // Upstream #1142: "2 ?" did not say what the person had to do.
+        let row = store::Row { dir: "/none".into(), title: "Export".into(), asked: 0.0, pinned: false };
+        let p = theme::palette(true);
+        let texts = |questions: usize, current: bool| {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let state = RowState { current, busy: false, unread: false, draft: false, questions };
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 60.0));
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                session_row(ui, &row, state, 120.0, &p);
+            });
+            out.textures_delta.clear();
+            let text = |s: egui::epaint::ClippedShape| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            };
+            out.shapes.into_iter().filter_map(text).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(0, false), ["Export", "2m"]);
+        assert_eq!(texts(1, false), ["Export", "To answer"]);
+        assert_eq!(texts(3, false), ["Export", "3 to answer"]);
+        assert_eq!(texts(1, true), ["Export", "2m"], "the questions of the open one are in sight");
     }
 
     #[test]

@@ -549,6 +549,21 @@ pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
+/// Change one key that holds an object, under the lock, so that what another process saved in it meanwhile stays.
+/// Fails rather than replace a value it does not understand.
+pub fn change_setting(key: &str, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
+    let _lock = settings_lock().map_err(|e| e.to_string())?;
+    let mut data = read_settings()?;
+    let slot = data.entry(key).or_insert_with(|| json!({}));
+    if slot.is_null() {
+        *slot = json!({});
+    }
+    let path = settings_path();
+    let saved = slot.as_object_mut().ok_or_else(|| format!("{}: \"{key}\" must be an object.", path.display()))?;
+    change(saved);
+    write_settings(&data).map_err(|e| e.to_string())
+}
+
 /// (provider, api_base, api_key_env, auth mode, gateway): what makes two connections the same.
 fn identity(config: &Map<String, Value>) -> (String, String, String, String, Value) {
     let name =
