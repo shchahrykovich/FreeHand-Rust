@@ -41,6 +41,7 @@ pub const USER_SETTINGS: &[&str] = &[
     "stream_idle_timeout_ms",
     "compaction",
     "progress_updates",
+    "request_user_input",
     "next_question",
     "send_reasoning",
     "image_max_bytes",

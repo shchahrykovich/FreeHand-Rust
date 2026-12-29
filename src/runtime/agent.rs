@@ -849,9 +849,15 @@ impl Agent {
         })
     }
 
+    /// Whether the model may ask the person now: someone is there, and the setting is not off.
+    fn asks_person(&self) -> bool {
+        let on = self.cfg.get("request_user_input").is_none_or(|v| *v == json!(true));
+        self.interactive && self.user_input.is_some() && on
+    }
+
     pub fn tools(&self) -> Vec<Value> {
         let mut specs = tool_specs(&self.user, self.interactive);
-        if self.interactive {
+        if self.asks_person() {
             specs.extend(self.user_input.iter().map(|u| u.spec()));
         }
         specs
@@ -933,9 +939,9 @@ impl Agent {
             let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             let data = data.as_object().cloned().ok_or("config.json must be a JSON object")?;
             compaction::validate(data.get("compaction"))?;
-            if let Some(p) = data.get("progress_updates") {
-                if !p.is_boolean() {
-                    return Err("progress_updates must be true or false".into());
+            for key in ["progress_updates", "request_user_input"] {
+                if data.get(key).is_some_and(|v| !v.is_boolean()) {
+                    return Err(format!("{key} must be true or false"));
                 }
             }
             Ok(data)
@@ -968,7 +974,7 @@ impl Agent {
         self.prompt = raw
             .replace("{transcript_path}", &self.h.join("transcript.json").to_string_lossy())
             .replace("{image_part}", self.provider.image_part());
-        if self.interactive && self.user_input.is_some() {
+        if self.asks_person() {
             self.prompt = self.prompt.replacen("Tool: bash.", "Tools: bash, request_user_input.", 1);
         }
         if self.cfg.get("progress_updates") == Some(&json!(true)) {
@@ -2952,7 +2958,7 @@ because waiting does not start a server"),
                 };
                 self.observe("tool_start", json!({"name": name, "args": args, "output": output}));
                 if result.is_none() {
-                    let asks = self.user_input.clone().filter(|_| interactive && name == "request_user_input");
+                    let asks = self.user_input.clone().filter(|_| self.asks_person() && name == "request_user_input");
                     let ran = match asks {
                         _ if name == "bash" => Some(self.tool_bash(&args, k)),
                         Some(user) => Some(user.call(&args, &self.shared).inspect(|r| {
