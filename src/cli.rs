@@ -442,6 +442,9 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             agent.observer = Some(Box::new(move |k, v| r2.lock().unwrap().observe(k, v)));
         }
     }
+    // Only for a turn that started: the record of a refused one would shift every later message in a rewind.
+    let dir = d.to_path_buf();
+    agent.headless_message = Some(Box::new(move |text, at| record_message(&dir, at, &session::user_text(text))));
     watch_interrupts(&agent.shared);
     let stopped = |agent: &mut Agent| {
         renderer.lock().unwrap().close_line();
@@ -470,7 +473,6 @@ pub fn run_headless(d: &Path, as_json: bool, message: Option<&str>, overrides: &
             if let Some(problem) = session::credentials_problem(&agent.cfg) {
                 return startup_error(problem, "credentials");
             }
-            record_message(d, agent.items.len(), text);
             // For a message, submit_with runs `stopped` while it holds the session lock, so the save cannot land in a
             // turn another process started on this session after the lock was let go.
             agent.submit_with(text, vec![], false, false, stopped).map(|(status, summary)| {

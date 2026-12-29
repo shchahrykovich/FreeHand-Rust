@@ -279,3 +279,45 @@ fn the_session_list_shows_when_the_person_last_wrote() {
     let shown: Vec<String> = r.out.lines().map(|l| l.chars().take(38).collect()).collect();
     assert_eq!(shown, wanted, "{}", r.err);
 }
+
+/// What the person said: in the journal, in the conversation the window shows, and the records of messages.json.
+fn history(d: &Path) -> (Vec<String>, Vec<String>, Vec<Value>) {
+    use freehand::conversation::{Conversation, Entry};
+    let journal = session::journal(d);
+    let said = journal.iter().filter(|e| e["kind"] == "user").map(|e| session::user_text(e["text"].as_str().unwrap()));
+    let shown = Conversation::load(d).entries.into_iter().filter_map(|e| match e {
+        Entry::User { text, .. } => Some(text),
+        _ => None,
+    });
+    let records = std::fs::read_to_string(d.join("messages.json")).unwrap_or("[]".into());
+    (said.collect(), shown.collect(), serde_json::from_str(&records).unwrap())
+}
+
+#[test]
+fn each_headless_turn_is_in_the_journal_and_has_its_message_record() {
+    // Upstream #299: the first task was in neither, so a session list and a rewind did not know of it.
+    let (m, _fake, d) = after_a_task("second answer");
+    let (said, shown, records) = history(&d);
+    assert_eq!((said.len(), &said, records.len()), (1, &shown, 1), "{said:?} {records:?}");
+    let keys: Vec<&String> = records[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["items", "commit", "text", "time"], "the key order of the Python records");
+    assert_eq!((&records[0]["items"], &records[0]["text"]), (&json!(0), &json!(said[0])));
+    let before = transcript(&d).len();
+
+    assert_eq!(m.run(&["--resume", id(&d), "-p", "second question"]).code, 0);
+    let (now_said, shown, records) = history(&d);
+    assert_eq!((&now_said, now_said.len(), &now_said[1]), (&shown, 2, &"second question".to_string()));
+    assert_eq!((records.len(), &records[1]["text"]), (2, &json!("second question")));
+    assert_eq!(records[1]["items"], json!(before));
+}
+
+#[test]
+fn a_headless_turn_refused_as_busy_leaves_no_message_record() {
+    let (m, fake, d) = after_a_task("must not be asked");
+    let before = history(&d);
+    let busy = session::locked(&d).unwrap();
+    assert_eq!(m.run(&["--resume", id(&d), "-p", "not this one"]).code, 2);
+    drop(busy);
+    assert_eq!(history(&d), before);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}

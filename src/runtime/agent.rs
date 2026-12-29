@@ -522,6 +522,7 @@ pub trait UserInput: Send + Sync {
 }
 
 pub type Observer = Box<dyn FnMut(&str, &Value) + Send>;
+pub type HeadlessMessage = Box<dyn FnMut(&str, usize) + Send>;
 
 /// What starts a turn.
 enum Submission<'a> {
@@ -580,6 +581,9 @@ pub struct Agent {
     pub trace: Trace,
     pub request_ends: Vec<usize>,
     pub observer: Option<Observer>,
+    /// Told of the message a headless turn is about to run with, and how many items came before it. Only a turn that
+    /// has the session lock gets here.
+    pub headless_message: Option<HeadlessMessage>,
     pub log_to_stderr: bool,
     /// How the person signs in again where they are (the interface: /login).
     pub login_hint: String,
@@ -830,6 +834,7 @@ impl Agent {
             trace: Trace::new(&trace_dir(root)),
             request_ends: vec![],
             observer: None,
+            headless_message: None,
             log_to_stderr: true,
             login_hint: "`freehand login`".into(),
             user,
@@ -2434,6 +2439,7 @@ because waiting does not start a server"),
         if !resumed {
             let task = std::fs::read_to_string(self.h.join("task.md")).unwrap_or_else(|_| "No task given.".into());
             self.items = vec![self.provider.user(&[json!({"type": "input_text", "text": task})])];
+            self.journal("user", json!({"text": task}));
             self.save_transcript(true)?;
             let msg = format!(
                 "start: model={} effort={} api={}",
@@ -2442,6 +2448,9 @@ because waiting does not start a server"),
                 self.cfg_str("api_base")
             );
             self.log(&msg);
+            if let Some(record) = &mut self.headless_message {
+                record(&task, 0);
+            }
         } else {
             let msg = format!("resumed at turn {} ({} items)", ival(&self.meta, "turn"), self.items.len());
             self.log(&msg);
@@ -2548,6 +2557,11 @@ because waiting does not start a server"),
         }
         self.check_cancel()?;
         self.load_transcript_if_edited("between turns");
+        let before = self.items.len();
+        let headless = match &what {
+            Submission::Message(text, _) if !interactive => Some(*text),
+            _ => None,
+        };
         match what {
             // Another process may have advanced the session since the button was clicked.
             Submission::Resume(turn) if !self.can_resume(turn) => {
@@ -2568,6 +2582,9 @@ because waiting does not start a server"),
         self.save_transcript(true)?;
         if self.edited_pending {
             self.save_meta();
+        }
+        if let (Some(text), Some(record)) = (headless, &mut self.headless_message) {
+            record(text, before);
         }
         let (mut status, summary) = match self.run_turn(interactive) {
             // An error that is only shown disappears on reload. The history gets its kind, in the words of the Python
