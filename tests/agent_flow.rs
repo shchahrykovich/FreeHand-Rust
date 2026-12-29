@@ -697,6 +697,37 @@ fn the_fallback_summarizes_once_on_overflow_then_retries() {
 }
 
 #[test]
+fn a_request_too_large_in_bytes_keeps_its_images_and_is_not_summarized_or_retried() {
+    // Upstream #1210: HTTP 413 was taken for a full context, which cost a summary that could not help.
+    for detail in ["Request Entity Too Large", "Payload too large (independent of context window)"] {
+        let refused = Reply::Status(413, json!({"error": {"message": detail}}).to_string());
+        let fake = serve(vec![refused, responses_text("checkpoint")]);
+        let (_tmp, root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
+        let image = json!({"type": "input_image", "image_url": format!("data:image/png;base64,{PNG_B64}")});
+        a.items.push(json!({"type": "message", "role": "user", "content": [image]}));
+        a.save_transcript(true).unwrap();
+        let before = a.items.clone();
+        let (status, message) = a.run_turn(true).unwrap();
+        assert_eq!((status.as_str(), fake.requests.lock().unwrap().len()), ("error", 1), "{message}");
+        let said = message.contains(&format!("(HTTP 413): {detail}. Earlier images count toward the size limit."));
+        assert!(said, "{message}");
+        assert!(message.ends_with("Try fewer or smaller attachments, or start a new conversation."), "{message}");
+        assert!(a.items == before && transcript(&root) == before);
+        assert!(compaction_archives(&root).is_empty());
+    }
+}
+
+#[test]
+fn a_token_limit_sent_as_http_413_is_still_a_full_context() {
+    let limit = json!({"error": {"message": "Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."}});
+    let refused = Reply::Status(413, limit.to_string());
+    let fake = serve(vec![refused, responses_text("checkpoint"), responses_text("finished")]);
+    let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
+    assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "finished".to_string()));
+    assert!(first_text(&a).starts_with(SUMMARIZED));
+}
+
+#[test]
 fn unknown_spending_stops_a_session_with_a_budget_and_still_does_after_a_restart() {
     // Upstream #585: a call without a price counted as free.
     for summary in [false, true] {
