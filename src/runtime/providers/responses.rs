@@ -82,9 +82,25 @@ impl Responses {
             r["summary"] = cfg["reasoning_summary"].clone();
         }
         let mut body = Map::new();
-        let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
-        body.insert("model".into(), json!(deployment(model, cfg.get("accounts"))));
-        body.insert("instructions".into(), json!(req.prompt));
+        let model = deployment(cfg.get("model").and_then(Value::as_str).unwrap_or(""), cfg.get("accounts"));
+        // Astra renders top-level instructions after the last cacheable message. The prefix stays off the transcript.
+        let own_address = match cfg.get("api_base") {
+            Some(base) => base.as_str().is_some_and(|b| b.trim_end_matches('/') == self.api_base()),
+            None => true,
+        };
+        let mut instructions = req.prompt;
+        if model == "gpt-6.3-astra"
+            && !instructions.is_empty()
+            && !truthy(cfg.get("gateway"))
+            && own_address
+            && !persistent
+            && !req.compacting
+        {
+            items.insert(0, self.note(instructions));
+            instructions = "";
+        }
+        body.insert("model".into(), json!(model));
+        body.insert("instructions".into(), json!(instructions));
         body.insert("input".into(), Value::Array(items));
         body.insert("tools".into(), Value::Array(tools));
         body.insert(
@@ -486,6 +502,60 @@ mod tests {
                 json!({"type": "function_call_output", "id": "keep", "call_id": "c"})
             ]
         );
+    }
+
+    /// The body of a request with these settings over a request to OpenAI's own address.
+    fn body_with(changes: Value, items: &[Value], compacting: bool, plan: bool) -> Map<String, Value> {
+        let mut cfg = json!({"model": "gpt-6.3-astra", "api_base": Responses.api_base()}).as_object().cloned().unwrap();
+        cfg.extend(changes.as_object().cloned().unwrap());
+        let (mut ends, mut no_options) = (vec![], false);
+        let req = Request {
+            cfg: &cfg,
+            prompt: "fixed",
+            items,
+            tools: &[],
+            session_id: "same",
+            home: std::path::Path::new("/nonexistent"),
+            request_ends: &mut ends,
+            no_stream_options: &mut no_options,
+            cache: &mut Default::default(),
+            compacting,
+        };
+        Responses.body(&req, plan)
+    }
+
+    #[test]
+    fn astra_at_openai_gets_its_instructions_as_the_first_message() {
+        // Upstream #1184, #1203: this model renders top-level instructions after the last message it can cache.
+        let items = [Responses.user(&[json!({"type": "input_text", "text": "hello"})]), Responses.note("[harness] 1")];
+        let elsewhere = json!({"api_base": "https://gateway.example/v1"});
+        let slash = json!({"api_base": format!("{}/", Responses.api_base())});
+        for plan in [true, false] {
+            let mut expected = body_with(elsewhere.clone(), &items, false, plan);
+            assert_eq!((&expected["instructions"], &expected["input"]), (&json!("fixed"), &json!(items)));
+            expected["instructions"] = json!("");
+            expected["input"] = json!([Responses.note("fixed"), items[0], items[1]]);
+            let sent = body_with(slash.clone(), &items, false, plan);
+            assert_eq!(sent, expected);
+            assert!(sent.keys().eq(expected.keys()), "the key order of the Python request");
+        }
+    }
+
+    #[test]
+    fn other_requests_keep_their_top_level_instructions() {
+        let items = [Responses.user(&[json!({"type": "input_text", "text": "hi"})])];
+        for (changes, compacting) in [
+            (json!({"model": "gpt-6.2-astra"}), false),
+            (json!({"model": "gpt-6.1-sol"}), false),
+            (json!({"model": "custom/gpt-6.3-astra"}), false),
+            (json!({"reasoning_effort": "persistent"}), false),
+            (json!({}), true),
+            (json!({"api_base": "https://api.openai.com/v1/custom"}), false),
+            (json!({"gateway": {"api_base": "https://api.openai.com/v1"}}), false),
+        ] {
+            let body = body_with(changes.clone(), &items, compacting, false);
+            assert_eq!((&body["instructions"], &body["input"]), (&json!("fixed"), &json!(items)), "{changes}");
+        }
     }
 
     #[test]
