@@ -259,6 +259,33 @@ fn a_message_sent_during_the_last_step_starts_the_next_turn() {
     );
 }
 
+#[test]
+fn a_stop_that_lands_after_the_reply_gives_back_what_was_waiting() {
+    // Upstream c06e746: the waiting message started a new turn, right after the person had pressed Stop.
+    let fake = serve(vec![responses_text("One."), responses_text("Two.")]);
+    let (_work, mut chat) = new_chat(&fake);
+    let (tx, over) = std::sync::mpsc::channel();
+    chat.send("start", Arc::new(move || drop(tx.send(())))).unwrap();
+    // the reply is complete when the worker reports nothing more; the window has not looked at the result yet
+    let t0 = Instant::now();
+    while over.recv_timeout(Duration::from_millis(500)).is_ok() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the turn did not end");
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    chat.send("and this", nothing()).unwrap();
+    assert_eq!(chat.queued, ["and this"]);
+    chat.stop();
+    wait(&mut chat);
+    assert_eq!(std::mem::take(&mut chat.returned), ["and this"]);
+    assert!(chat.queued.is_empty());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1, "nothing is sent after Stop");
+
+    chat.send("go on", nothing()).unwrap();
+    wait(&mut chat);
+    let sent = fake.requests.lock().unwrap()[1].body["input"].to_string();
+    assert!(sent.contains("go on") && !sent.contains("and this"), "{sent}");
+}
+
 fn ask(extra: Value) -> Reply {
     let mut args = json!({"questions": [{"title": "Export format?", "options": ["CSV", "JSON"]},
                                         {"title": "File name?"}]});
