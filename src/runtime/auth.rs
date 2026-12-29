@@ -164,7 +164,8 @@ impl Store {
         std::fs::create_dir_all(&self.root)?;
         let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        // of its own for each save: threads of one process save too
+        let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
         {
             use std::os::unix::fs::OpenOptionsExt;
             let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
@@ -712,6 +713,30 @@ mod tests {
         assert!(store.set_api_key("OPENAI_API_KEY", None).unwrap());
         assert!(!store.set_api_key("OPENAI_API_KEY", None).unwrap());
         assert!(store.api_keys().is_empty());
+    }
+
+    #[test]
+    fn threads_that_save_at_the_same_time_do_not_share_a_temporary_file() {
+        // Upstream 5219d27: the name had only the process in it, so one thread renamed the file of another away.
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(8);
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            let save = |i: usize| {
+                let (root, start) = (dir.path(), &start);
+                scope.spawn(move || {
+                    let mut data = Map::new();
+                    data.insert("accounts".into(), json!({"who": format!("{i}").repeat(1000 * (i + 1))}));
+                    start.wait();
+                    (0..10).filter_map(|_| Store::new(Some(root)).save(&data).err()).map(|e| e.to_string()).collect()
+                })
+            };
+            let threads: Vec<std::thread::ScopedJoinHandle<Vec<String>>> = (0..8).map(save).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(util::read_json(&Store::new(Some(dir.path())).path).is_ok(), "one whole save is left");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["auth.json"]);
     }
 
     #[test]
