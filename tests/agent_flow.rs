@@ -1852,3 +1852,118 @@ fn an_anthropic_stream_cut_after_a_tool_call_is_retried_without_running_it_again
     assert_eq!(std::fs::read_to_string(tmp.path().join("work/ran")).unwrap(), "once\n");
     assert!(!json!(transcript(&root)).to_string().contains("partial"));
 }
+
+/// The tool calls the transcript has after a model reply with these `tool_calls` deltas, one list per chunk: the ID and
+/// the arguments of each call.
+fn streamed_calls(history: &[Value], deltas: &[Value]) -> Vec<(String, String)> {
+    let mut chunks: Vec<Value> =
+        deltas.iter().map(|d| json!({"choices": [{"index": 0, "delta": {"tool_calls": d}}]})).collect();
+    chunks.push(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}));
+    let fake = serve(vec![Reply::Sse(sse(&chunks) + "data: [DONE]\n\n"), chat_text("done")]);
+    calls_of(&fake, history)
+}
+
+fn calls_of(fake: &Fake, history: &[Value]) -> Vec<(String, String)> {
+    let (_tmp, root) = session(fake, json!({"model": "llama3.3", "provider": "openai-chat"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    a.items = history.to_vec();
+    a.save_transcript(true).unwrap();
+    assert_eq!(a.submit("go", vec![], true).unwrap(), ("replied".to_string(), "done".to_string()));
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let calls = |i: &Value| i["tool_calls"].as_array().cloned().unwrap_or_default();
+    let new: Vec<Value> = transcript(&root)[history.len()..].iter().flat_map(calls).collect();
+    assert!(new.iter().all(|c| c["function"]["name"] == "bash"), "{new:?}");
+    new.iter().map(|c| (text(&c["id"]), text(&c["function"]["arguments"]))).collect()
+}
+
+fn pairs(calls: &[(&str, &str)]) -> Vec<(String, String)> {
+    calls.iter().map(|(id, args)| (id.to_string(), args.to_string())).collect()
+}
+
+#[test]
+fn chat_tool_calls_are_assembled_without_an_index_or_with_null() {
+    // Upstream #562.
+    let one = streamed_calls(
+        &[],
+        &[
+            json!([{"index": null, "id": "call_1", "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":"}}]),
+            json!([{"function": {"arguments": " \"true 1\"}"}}]),
+        ],
+    );
+    assert_eq!(one, pairs(&[("call_1", r#"{"command": "true 1"}"#)]));
+    let two = streamed_calls(
+        &[],
+        &[
+            json!([{"id": "call_a", "function": {"name": "bash", "arguments": "{\"command\":"}},
+                {"id": "call_b", "function": {"name": "bash", "arguments": "{\"command\":"}}]),
+            json!([{"id": "call_a", "function": {"arguments": " \"true a\"}"}},
+                {"id": "call_b", "function": {"arguments": " \"true b\"}"}}]),
+        ],
+    );
+    assert_eq!(two, pairs(&[("call_a", r#"{"command": "true a"}"#), ("call_b", r#"{"command": "true b"}"#)]));
+}
+
+#[test]
+fn a_new_id_on_a_used_index_is_a_call_of_its_own_and_the_index_gives_the_order() {
+    // the older Ollama API sends index 0 for every call
+    let call = |id: &str, args: &str| json!([{"index": 0, "id": id, "function": {"name": "bash", "arguments": args}}]);
+    let reused = streamed_calls(
+        &[],
+        &[
+            call("call_abc", "{\"command\":\"true a\"}"),
+            call("call_def", "{\"command\":"),
+            json!([{"index": 0, "function": {"arguments": "\"true b\"}"}}]),
+        ],
+    );
+    assert_eq!(reused, pairs(&[("call_abc", r#"{"command":"true a"}"#), ("call_def", r#"{"command":"true b"}"#)]));
+    let ordered = streamed_calls(
+        &[],
+        &[json!([
+            {"index": 1, "id": "second", "function": {"name": "bash", "arguments": "{\"command\":\"true 2\"}"}},
+            {"index": 0, "id": "first", "function": {"name": "bash", "arguments": "{\"command\":\"true 1\"}"}}])],
+    );
+    assert_eq!(ordered, pairs(&[("first", r#"{"command":"true 1"}"#), ("second", r#"{"command":"true 2"}"#)]));
+}
+
+#[test]
+fn the_ids_given_to_chat_tool_calls_without_one_are_new_in_the_conversation() {
+    let history = [
+        json!({"role": "user", "content": "before"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function",
+            "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}}]}),
+        json!({"role": "tool", "tool_call_id": "call_0", "content": "ok"}),
+    ];
+    let call = |n: i64| json!({"name": "bash", "arguments": format!("{{\"command\":\"true {n}\"}}")});
+    let ids = |calls: Vec<(String, String)>| calls.into_iter().map(|c| c.0).collect::<Vec<_>>();
+    let streamed = streamed_calls(
+        &history,
+        &[json!([{"index": 0, "id": "call_1", "function": call(1)}, {"index": 1, "function": call(2)},
+            {"index": 2, "function": call(3)}])],
+    );
+    assert_eq!(ids(streamed), ["call_1", "call_2", "call_3"]);
+
+    let message = json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": "call_1", "type": "function", "function": call(1)}, {"type": "function", "function": call(2)}]});
+    let whole = json!({"choices": [{"finish_reason": "tool_calls", "message": message}], "usage": {}});
+    let fake = serve(vec![Reply::Status(200, whole.to_string()), chat_text("done")]);
+    assert_eq!(ids(calls_of(&fake, &history)), ["call_1", "call_2"]);
+}
+
+#[test]
+fn a_chat_stream_that_does_not_say_which_call_goes_on_is_asked_again() {
+    for index in [Value::Null, json!(0)] {
+        let start =
+            |id: &str| json!({"id": id, "index": index, "function": {"name": "bash", "arguments": "{\"command\":"}});
+        let chunk = |calls: Value| json!({"choices": [{"index": 0, "delta": {"tool_calls": calls}}]});
+        let events = [
+            chunk(json!([start("left"), start("right")])),
+            chunk(json!([{"index": index, "function": {"arguments": "\"true a\"}"}}])),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        ];
+        let fake = serve(vec![Reply::Sse(sse(&events) + "data: [DONE]\n\n"), chat_text("done")]);
+        assert_eq!(calls_of(&fake, &[]), [], "no command runs with the arguments of another");
+        assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    }
+}
