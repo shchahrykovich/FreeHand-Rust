@@ -479,6 +479,30 @@ pub fn load_settings() -> Map<String, Value> {
     read_settings().unwrap_or_default()
 }
 
+/// The preferences that hold for every conversation, with what they are when the settings do not name them.
+pub const CONVERSATION_DEFAULTS: &[(&str, bool)] =
+    &[("progress_updates", true), ("request_user_input", true), ("next_question", false)];
+
+/// Between interactive turns: take the preferences from the settings, without rewriting the session's config.json.
+/// Returns whether one changed.
+pub fn apply_conversation_settings(agent: &mut Agent) -> bool {
+    let Ok(settings) = read_settings() else {
+        return false; // keep the last good choices while the person repairs the file
+    };
+    let mut changed = vec![];
+    for (key, default) in CONVERSATION_DEFAULTS {
+        let value = settings.get(*key).cloned().unwrap_or(json!(default));
+        if value.is_boolean() && agent.cfg.get(*key) != Some(&value) {
+            agent.cfg.insert(key.to_string(), value);
+            changed.push(*key);
+        }
+    }
+    if changed.iter().any(|key| ["progress_updates", "request_user_input"].contains(key)) {
+        agent.load_prompt();
+    }
+    !changed.is_empty()
+}
+
 /// The "gateway" setting: one service that serves GPT through the Responses API and Claude through the Messages API
 /// with one key (such as LiteLLM). With it, the model's name picks the API.
 pub fn gateway() -> Option<Map<String, Value>> {

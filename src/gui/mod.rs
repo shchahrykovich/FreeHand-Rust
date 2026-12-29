@@ -221,8 +221,9 @@ impl App {
     fn refresh(&mut self) {
         self.sessions = session::all_sessions();
         // the Python window or an editor may have changed the sidebar's settings
-        let store::Settings { projects, limits, .. } = store::Settings::load();
+        let store::Settings { projects, limits, progress, questions, .. } = store::Settings::load();
         (self.settings.projects, self.settings.limits) = (projects, limits);
+        (self.settings.progress, self.settings.questions) = (progress, questions);
         self.refreshed = util::now();
     }
 
@@ -1121,6 +1122,34 @@ impl App {
                 }
             }
         });
+        group_label(ui, "Conversation", p);
+        group(ui, p, |ui| {
+            let mut progress = self.settings.progress;
+            let detail = "Get brief progress updates while the model works.";
+            detail_row(ui, "Progress updates", detail, p, |ui| switch(ui, &mut progress, "Progress updates", p));
+            if progress != self.settings.progress {
+                match session::save_setting("progress_updates", json!(progress)) {
+                    Ok(()) => self.settings.progress = progress,
+                    Err(e) => self.say(e, true),
+                }
+            }
+            hairline(ui, p);
+            let mut questions = self.settings.questions;
+            let detail = "Let the model ask you questions while it works.";
+            detail_row(ui, "Proactive questions", detail, p, |ui| switch(ui, &mut questions, "Proactive questions", p));
+            if questions != self.settings.questions {
+                match session::save_setting("request_user_input", json!(questions)) {
+                    Ok(()) => self.settings.questions = questions,
+                    Err(e) => self.say(e, true),
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(4.0);
+            let note = "These settings apply to all conversations. Changes take effect after any turn in progress.";
+            ui.label(RichText::new(note).font(theme::font(theme::S)).color(p.muted));
+        });
         group_label(ui, "ChatGPT", p);
         let working = self.login.is_some();
         group(ui, p, |ui| {
@@ -1850,6 +1879,26 @@ fn detail_row(ui: &mut Ui, label: &str, detail: &str, p: &Palette, control: impl
     });
 }
 
+/// The on/off switch (`.switch`): a 40×24 track with a round thumb.
+fn switch(ui: &mut Ui, on: &mut bool, label: &str, p: &Palette) {
+    let (rect, mut r) = ui.allocate_exact_size(egui::vec2(40.0, 24.0), Sense::click());
+    if r.clicked() {
+        *on = !*on;
+        r.mark_changed();
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, label));
+    let at = ui.ctx().animate_bool_with_time(r.id, *on, 0.18);
+    let painter = ui.painter();
+    painter.rect_filled(rect, rect.height() / 2.0, if *on { p.accent } else { p.fill_strong });
+    let thumb = egui::pos2(rect.left() + 12.0 + 16.0 * at, rect.center().y);
+    painter.circle(thumb, 10.0, egui::Color32::WHITE, Stroke::new(0.5, egui::Color32::from_black_alpha(15)));
+    if r.has_focus() {
+        let (around, ring) = (rect.expand(2.0), Stroke::new(2.0, p.muted));
+        painter.rect_stroke(around, around.height() / 2.0, ring, egui::StrokeKind::Outside);
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
 /// The line under the ChatGPT row: the account signed in (`freehand status`'s name for it), or what signing in gives.
 fn chatgpt_detail(account: Option<serde_json::Map<String, serde_json::Value>>) -> String {
     let Some(a) = account else { return "Use your ChatGPT plan".into() };
@@ -2029,28 +2078,31 @@ mod tests {
         height
     }
 
-    /// The sidebar alone, 264×1200 points, drawn without a window; what it shows is read from the text it paints.
+    /// The sidebar alone, 264×1200 points, or what `draw` draws at another `width`, without a window; what it shows
+    /// is read from the text it paints.
     struct Side {
         ctx: egui::Context,
         app: App,
         texts: Vec<(String, egui::Pos2)>,
+        draw: fn(&mut App, &mut Ui, &Palette),
+        width: f32,
     }
 
     impl Side {
         fn new() -> Side {
             let ctx = egui::Context::default();
             let app = App::new(&ctx, None, None);
-            let mut side = Side { ctx, app, texts: vec![] };
+            let mut side = Side { ctx, app, texts: vec![], draw: |app, ui, p| app.sidebar(ui, p), width: SIDEBAR };
             side.frame(vec![]);
             side.frame(vec![]);
             side
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
-            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SIDEBAR, 1200.0));
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.width, 1200.0));
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let app = &mut self.app;
-            let mut out = self.ctx.run_ui(input, |ui| app.sidebar(ui, &theme::palette(true)));
+            let (app, draw) = (&mut self.app, self.draw);
+            let mut out = self.ctx.run_ui(input, |ui| draw(app, ui, &theme::palette(true)));
             out.textures_delta.clear();
             self.texts.clear();
             for s in &out.shapes {
@@ -2063,6 +2115,10 @@ mod tests {
         fn click(&mut self, text: &str) {
             let pos =
                 self.texts.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: {:?}", self.texts)).1;
+            self.click_at(pos);
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -2088,6 +2144,29 @@ mod tests {
         fn count(&self, start: &str) -> usize {
             self.texts.iter().filter(|(t, _)| t.starts_with(start)).count()
         }
+    }
+
+    #[test]
+    fn the_conversation_switches_save_the_preferences_of_all_conversations() {
+        session::tests::with_home(|_| {
+            let mut side = Side::new();
+            side.draw = |app, ui, p| app.settings_body(ui, p);
+            side.width = 600.0;
+            side.frame(vec![]);
+            assert!(side.shows("Conversation") && side.shows("Progress updates"), "{:?}", side.texts);
+            for (label, key) in
+                [("Progress updates", "progress_updates"), ("Proactive questions", "request_user_input")]
+            {
+                for wanted in [false, true] {
+                    let y = side.texts.iter().find(|(t, _)| t == label).unwrap().1.y;
+                    side.click_at(egui::pos2(600.0 - 14.0 - 20.0, y + 8.0));
+                    assert_eq!(session::load_settings().get(key), Some(&json!(wanted)), "{label}");
+                }
+            }
+            session::save_setting("request_user_input", json!(false)).unwrap();
+            side.app.refresh();
+            assert!(side.app.settings.progress && !side.app.settings.questions, "changed by another window");
+        });
     }
 
     #[test]

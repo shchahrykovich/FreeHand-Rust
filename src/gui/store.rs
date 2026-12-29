@@ -50,6 +50,9 @@ pub struct Settings {
     pub theme: String,
     /// "off", "titles" or "full".
     pub thinking: String,
+    /// Preferences for every conversation: `progress_updates` and `request_user_input`.
+    pub progress: bool,
+    pub questions: bool,
     pub projects: WebProjects,
     pub limits: Limits,
 }
@@ -65,12 +68,15 @@ impl Settings {
         let pick = |key: &str, allowed: &[&str], default: &str| {
             data.get(key).and_then(Value::as_str).filter(|v| allowed.contains(v)).unwrap_or(default).to_string()
         };
+        let on = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(true);
         let wp = data.get("web_projects");
         let names = wp.and_then(|w| w.get("names")).and_then(Value::as_object);
         let names = names.into_iter().flatten().filter_map(|(path, name)| Some((path.clone(), name.as_str()?.into())));
         Settings {
             theme: pick("web_theme", &["system", "light", "dark"], DEFAULT_THEME),
             thinking: pick("show_thinking", &["off", "titles", "full"], DEFAULT_THINKING),
+            progress: on("progress_updates"),
+            questions: on("request_user_input"),
             projects: WebProjects {
                 added: strings(wp.and_then(|w| w.get("added"))),
                 hidden: strings(wp.and_then(|w| w.get("hidden"))),
@@ -408,6 +414,7 @@ mod tests {
     fn settings_fall_back_to_the_python_defaults() {
         let s = Settings::from_map(&Map::new());
         assert_eq!((s.theme.as_str(), s.thinking.as_str()), ("dark", "full"));
+        assert!(s.progress && s.questions, "both are on unless they are turned off");
         let data = json!({"web_theme": "light", "show_thinking": "bogus", "web_projects": {"added": ["/a"]}});
         let s = Settings::from_map(data.as_object().unwrap());
         assert_eq!((s.theme.as_str(), s.thinking.as_str()), ("light", "full"));

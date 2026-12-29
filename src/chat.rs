@@ -167,6 +167,7 @@ impl Chat {
         let questions = Arc::new(Questions::default());
         agent.user_input = Some(questions.clone());
         agent.start()?;
+        session::apply_conversation_settings(&mut agent);
         let info = session::info(dir);
         let cwd = info.as_ref().and_then(|i| i.cwd()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
         let project = info.as_ref().map(|i| i.project().is_some()).unwrap_or(false);
@@ -238,7 +239,8 @@ impl Chat {
             self.conv = conv;
         }
         let dir = self.dir.clone().unwrap();
-        let agent = self.agent.take().ok_or("the session is not open")?;
+        let mut agent = self.agent.take().ok_or("the session is not open")?;
+        session::apply_conversation_settings(&mut agent);
         let mut body = text.to_string();
         if self.fresh {
             let trusted = agent.cfg.get("project_instructions") != Some(&json!(false));
@@ -269,6 +271,7 @@ impl Chat {
             self.agent = Some(agent);
             return Err("This failed request is no longer current.".into());
         }
+        session::apply_conversation_settings(&mut agent);
         self.work(agent, notify, move |agent| agent.resume(turn));
         Ok(())
     }

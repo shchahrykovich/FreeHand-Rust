@@ -170,6 +170,7 @@ impl Repl {
         agent.log_to_stderr = false;
         agent.login_hint = "`freehand login` (in another terminal)".into();
         agent.start()?;
+        session::apply_conversation_settings(&mut agent);
         let renderer = Arc::new(Mutex::new(Renderer::stdout()));
         let r2 = renderer.clone();
         agent.observer = Some(Box::new(move |k, v| r2.lock().unwrap().observe(k, v)));
@@ -266,6 +267,7 @@ impl Repl {
 
     /// Run one turn.
     pub fn send(&mut self, text: &str) {
+        session::apply_conversation_settings(&mut self.agent);
         let at = self.agent.items.len();
         let mut body = text.to_string();
         if self.fresh {
