@@ -67,8 +67,8 @@ the model. Ctrl-C stops a turn, Ctrl-D leaves.
 
 `freehand app` is a native window (egui), drawn after the Python Freehand's browser interface: the same sidebar of
 projects, the same conversation view and the same composer. It reads and writes the same files as the Python
-version, so both list the same conversations, and both use the `web_theme`, `show_thinking`, `web_projects` and
-`web_sidebar_limits` settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles. The sidebar shows
+version, so both list the same conversations, and both use the `web_theme`, `show_thinking`, `progress_updates`,
+`request_user_input`, `web_projects` and `web_sidebar_limits` settings in `config.json`. ⌘N starts a conversation, ⌘K searches the titles. The sidebar shows
 the latest eight projects, and eight conversations of each; "View all" opens a full list with its own search in the
 same place. `"web_sidebar_limits": {"projects": 4, "sessions": 6, "conversations": 3}` sets other numbers, from 1 to
 60. A project's menu can give it another name; its folder is not renamed.

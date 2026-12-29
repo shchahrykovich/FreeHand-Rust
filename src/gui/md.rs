@@ -392,17 +392,21 @@ fn block(ui: &mut Ui, b: &Block, p: &Palette, look: Look) {
 fn list(ui: &mut Ui, start: Option<u64>, items: &[Item], p: &Palette, look: Look) {
     for (n, item) in items.iter().enumerate() {
         if n > 0 {
-            ui.add_space(4.0);
+            let task = item.checked.is_some() || items[n - 1].checked.is_some();
+            ui.add_space(if task { 6.0 } else { 4.0 });
         }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, (look.size * LINE).round()), Sense::hover());
             match item.checked {
                 Some(on) => {
-                    let b = egui::Rect::from_center_size(rect.center() - egui::vec2(2.0, 0.0), egui::vec2(13.0, 13.0));
-                    let fill = if on { p.ink } else { egui::Color32::TRANSPARENT };
-                    let stroke = Stroke::new(1.5, if on { p.ink } else { p.muted });
-                    ui.painter().rect(b, 3.0, fill, stroke, egui::StrokeKind::Inside);
+                    let center = egui::pos2(rect.left() + 7.0, rect.center().y);
+                    if on {
+                        super::icons::pen_check(ui, center, p.ink);
+                    } else {
+                        let b = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
+                        ui.painter().rect_stroke(b, 3.0, Stroke::new(1.25, p.edge), egui::StrokeKind::Inside);
+                    }
                 }
                 None => {
                     let mark = match start {
@@ -668,6 +672,40 @@ mod tests {
         assert_eq!(b[2], Block::Code { lang: "python".into(), text: "def f():\n    pass".into() });
         let Block::List { start: None, items } = &b[3] else { panic!("{b:?}") };
         assert_eq!(items.iter().map(|i| i.checked).collect::<Vec<_>>(), [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn a_ticked_task_is_a_pen_mark_and_an_open_one_a_thin_box_beside_the_text() {
+        // Upstream ca4b4ec.
+        let blocks = parse("- [x] done\n- [ ] open");
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut left = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            left = ui.max_rect().left();
+            show(ui, &blocks);
+        });
+        out.textures_delta.clear(); // no renderer takes the font texture here
+        let (mut boxes, mut marks, mut texts) = (vec![], vec![], vec![]);
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Rect(r) if r.brush.is_some() => marks.push(r.rect.translate(egui::vec2(-left, 0.0))),
+                egui::Shape::Rect(r) if r.rect.height() < 21.0 => boxes.push(r.clone()),
+                egui::Shape::Text(t) => texts.push((t.pos.x - left, t.pos.y, t.galley.rect.height())),
+                _ => {}
+            }
+        }
+        assert_eq!(boxes.len(), 1, "only the open task has a box: {boxes:?}");
+        assert_eq!(marks.len(), 1, "only the finished task has the mark: {marks:?}");
+        assert_eq!((marks[0].size(), marks[0].center().x), (egui::vec2(20.0, 20.0), 7.0));
+        let b = &boxes[0];
+        assert_eq!((b.rect.size(), b.fill), (egui::vec2(12.0, 12.0), egui::Color32::TRANSPARENT));
+        assert_eq!((b.stroke.width, b.rect.left() - left), (1.25, 1.0));
+        assert_eq!((texts.len(), texts[0].0, texts[1].0), (2, 24.0, 24.0), "{texts:?}");
+        let line = (SIZE * LINE).round();
+        assert_eq!(texts[1].1 - texts[0].1, line + 6.0, "{texts:?}");
     }
 
     #[test]

@@ -87,6 +87,20 @@ pub fn paint(ui: &Ui, rect: egui::Rect, name: &str, size: f32, color: Color32) {
     image(name, size, color).paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(size)));
 }
 
+/// The mark of a finished task in a list, as drawn with a pen (`.say .box.on`), around *center*.
+pub fn pen_check(ui: &Ui, center: egui::Pos2, color: Color32) {
+    const SVG: &str = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\" width=\"20\" height=\"20\" fill=\"#ffffff\">",
+        "<path d=\"M2 10.6 Q3.1 8.5 4.6 9.8 L7.3 12.65 ",
+        "Q11.5 6.9 18.8 3.4 Q12.5 8.8 8.35 15.8 Q7.6 17 6.7 15.9 Z\"/></svg>",
+    );
+    let size = Vec2::splat(20.0);
+    Image::new(source("bytes://pen-check.svg".into(), SVG.into()))
+        .fit_to_exact_size(size)
+        .tint(color)
+        .paint_at(ui, egui::Rect::from_center_size(center, size));
+}
+
 /// The Freehand logo of the theme (assets/logo-on-*.svg, the Python page's), *height* points tall.
 pub fn logo(dark: bool, height: f32) -> Image<'static> {
     let (uri, bytes): (&str, &'static [u8]) = if dark {

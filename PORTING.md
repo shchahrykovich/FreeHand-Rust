@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `13e420b8318f815d78f3e4255990063f1e96eb4e` (2026-12-27, version 0.2.0) |
+| Ported from commit | `7796539ce4517cffaf365db940dd6c464ac91e52` (2026-12-29, version 0.2.1) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 13e420b..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 13e420b Upstream -- src/freehand/runtime`
+2. `git log --oneline 7796539..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff 7796539 Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -102,10 +102,11 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Context block of the first message (environment, `AGENTS.md` or the first of the `instruction_fallbacks` files, `CLAUDE.md` by default, skills), project trust | ported |
 | Skills from `~/.agents/skills` (default profile only), `$FREEHAND_HOME/skills`, and the folders of a trusted project | ported |
 | Rewinds in a session's journal | respected by the Markdown export and by `freehand app`; making a rewind (and with it `Agent.cut_items`) is not ported |
+| Preferences for all conversations: progress updates and the model's questions (settings `progress_updates`, `request_user_input`), read before each interactive turn | ported; the switches are in the settings of `freehand app` |
 | Questions from the model (`request_user_input`), with and without waiting for the answer | ported in `freehand app`: the model can wait later for a question it has asked (`request_id`) or add new ones (`append`); a question that nobody has begun to answer expires with the reply |
 | Going on from a model request that failed ("Try again"), also after a restart, without another message | `Agent::resume`; the button is in `freehand app` |
 | Container mode (hidden `freehand run`, `$FREEHAND_SESSION`) | ported |
-| Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (rename a project; pin, rename, archive, delete, fork a conversation), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects`, `web_sidebar_limits` are shared with Python |
+| Desktop interface (`freehand web` / the desktop app) | `freehand app`, a native egui window with the same look: sidebar of projects (rename a project; pin, rename, archive, delete, fork a conversation), conversation with Markdown and the model's steps, composer with model and effort menu, settings (theme, thinking, progress updates, proactive questions, sign-in). Settings keys `web_theme`, `show_thinking`, `web_projects`, `web_sidebar_limits` are shared with Python |
 
 ## What is not ported
 
@@ -125,12 +126,14 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
 | `freehand web`, `acp`, `mcp` (with its browser sign-in, `mcp login`), `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `mcp_oauth.py`, `stats.py` | |
 | The daily check for a newer release and its notice in the terminal (setting `update_check`, `FREEHAND_NO_UPDATE_CHECK`), automatic updates (setting `auto_update`) and `freehand update --rollback` | `updates.py`, `managed.py`, `pip_updates.py`, `tool_updates.py`, `ui.py` | they are for the Python package; the port is updated with Homebrew |
-| Snapshots and `/undo` | `snapshots.py` | deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
+| Snapshots and `/undo`, their size limits and expiry | `snapshots.py` | a headless turn is recorded in `messages.json` with `"commit": null`; deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
 | Native Windows (Git Bash, job objects, a console of its own, the desktop build) | `runtime/osutil.py`, `winpty.py`, `gitpaths.py`, `install.ps1`, `desktop/` | the port needs a Unix system |
 | Lifecycle hooks | `hooks.py` | |
 | The personal status line above the footer (setting `status_line` or `footer_command` in `config.json`) | `hooks.py`, `ui.py`, `tui.py` | the boolean `status_line` of a session's own `config.json` is ported |
 | User slash commands (Markdown files), skills by name with `/`, also in the middle of a message | `usercommands.py`, `tui.py` | `/skills` lists the skills |
-| Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one |
+| Automatic session titles, next-message suggestions | `ui.py`, `suggestions.py` | the title is the first message; `/rename` sets one; the setting `next_question` is kept and has no effect |
+| The interface in 16 languages | `web/i18n.js`, `server.py`, `desktop/` | `freehand app` is in English |
+| The connection's name beside Settings, and an icon chosen for a connection | `web/app.js`, `server.py`, `connections.py` | an icon saved in a connection of `config.json` is kept |
 | Plan limits display | `limits.py` | |
 | Model metadata (efforts per model, effort fitting), models.dev catalog sync (by hand and in the background) and the prices it brings | `modelmetadata.py`, `session.py` | `--effort` is sent as given, except `persistent`, which is refused where it is not offered; the catalog's times in the shared `models.json` are kept |
 | HTML export and resume replay from the journal | `export.py`, `html_preview.py` | Markdown export is ported |
