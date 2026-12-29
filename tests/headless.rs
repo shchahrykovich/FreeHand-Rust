@@ -259,3 +259,23 @@ fn an_interrupted_run_ends_its_events_with_a_result() {
         assert!(last["usage"]["model_calls"].is_number());
     }
 }
+
+#[test]
+fn the_session_list_shows_when_the_person_last_wrote() {
+    // Upstream 6bffa4d: the list is in this order, but it showed when each session's counters were last saved.
+    let m = machine();
+    let now = freehand::util::now();
+    let mut wanted = vec![];
+    for (name, asked) in [("20260101-000000-aaaa", now - 600.0), ("20260101-000000-bbbb", now - 7200.0)] {
+        let d = m.home.join(".freehand/sessions").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("session.json"), json!({"id": name, "cwd": m.work, "interactive": true}).to_string())
+            .unwrap();
+        std::fs::write(d.join("messages.json"), json!([{"time": asked, "text": "hello"}]).to_string()).unwrap();
+        let at = chrono::DateTime::from_timestamp(asked as i64, 0).unwrap().with_timezone(&chrono::Local);
+        wanted.push(format!("{name}  {}", at.format("%Y-%m-%d %H:%M")));
+    }
+    let r = m.run(&["sessions", "--all"]);
+    let shown: Vec<String> = r.out.lines().map(|l| l.chars().take(38).collect()).collect();
+    assert_eq!(shown, wanted, "{}", r.err);
+}

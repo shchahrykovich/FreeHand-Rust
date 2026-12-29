@@ -1115,7 +1115,7 @@ fn cmd_sessions(action: &str, id: Option<String>, all: bool, limit: usize, outpu
         session::all_sessions().into_iter().filter(|r| all || r.cwd().as_deref() == Some(&here)).collect();
     for r in rows.iter().take(limit) {
         let i = |k: &str| r.meta.get(k).and_then(Value::as_i64).unwrap_or(0);
-        let when = chrono::DateTime::from_timestamp(r.updated as i64, 0)
+        let when = chrono::DateTime::from_timestamp(r.asked as i64, 0)
             .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
         let wher = if all { format!("  {}", r.cwd().unwrap_or_default()) } else { String::new() };
