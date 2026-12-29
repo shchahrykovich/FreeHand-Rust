@@ -1262,23 +1262,31 @@ each got an error result. Re-run them if still needed."
         let tail = meta.get("transcript_edit_tail").and_then(Value::as_array).filter(|_| self.edited_pending);
         self.edit_tail = tail.cloned().unwrap_or_default();
         let path = self.h.join("transcript.json");
-        let raw = match std::fs::read(&path) {
+        let mut raw = match std::fs::read(&path) {
             Err(e) if missing(&e) => return Ok(!meta.is_empty()),
             other => other.map_err(|e| cannot(&path, e))?,
         };
+        let good = self.state_dir.join("transcript.last_good.json");
+        let read_good = || std::fs::read(&good).map_err(|e| cannot(&good, e));
+        let saved_sha = meta.get("transcript_sha").and_then(Value::as_str).unwrap_or("");
+        // An offline edit leaves the counters behind. Start from the last accepted context, so that the usual
+        // between-turn edit path can validate the change and keep the new user message on rejection.
+        if !saved_sha.is_empty() && saved_sha != sha_hex(&raw) && good.is_file() {
+            raw = read_good()?;
+        }
         match transcript_items(&raw) {
             Ok(items) => {
                 self.items = items;
                 self.transcript_sha = sha_hex(&raw);
             }
             Err(_) => {
-                let path = self.state_dir.join("transcript.last_good.json");
-                let good = std::fs::read(&path).map_err(|e| cannot(&path, e))?;
-                self.items = transcript_items(&good)
-                    .map_err(|e| format!("transcript.json and {} hold no transcript: {e}", path.display()))?;
+                raw = read_good()?;
+                self.items = transcript_items(&raw)
+                    .map_err(|e| format!("transcript.json and {} hold no transcript: {e}", good.display()))?;
                 self.transcript_sha = String::new();
             }
         }
+        self.saved_bytes = raw.len();
         self.saved_len = self.items.len();
         // A crash can leave the conversation on disk before its counters. Missing spend is not zero spend.
         if !self.items.is_empty() && !meta.contains_key("cost_usd") {

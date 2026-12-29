@@ -260,3 +260,78 @@ fn a_rejected_edit_keeps_the_command_that_made_it_and_its_result() {
     assert!(sent[2].to_string().contains("last accepted transcript was restored"));
     assert!(!transcript(&root).contains(&orphan()));
 }
+
+/// A session with one finished turn, after which *item* was added to transcript.json while nothing ran.
+fn edited_offline(fake: &Fake, item: Value) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (tmp, root) = session(fake, json!({"model": "gpt-6.1-sol", "max_turns": 4}), "unused");
+    let mut first = agent(&root);
+    first.start().unwrap();
+    assert_eq!(first.submit("first", vec![], true).unwrap(), ("replied".into(), "ok".into()));
+    let mut items = transcript(&root);
+    items.push(item);
+    write(&root.join("transcript.json"), &json!({"items": items}).to_string());
+    (tmp, root)
+}
+
+fn last_good(root: &Path) -> String {
+    std::fs::read_to_string(root.join(".state/transcript.last_good.json")).unwrap()
+}
+
+fn count(root: &Path, kind: &str) -> usize {
+    journal_kinds(root).iter().filter(|k| *k == kind).count()
+}
+
+#[test]
+fn an_edit_made_while_nothing_ran_is_taken_back_when_the_api_rejects_it() {
+    // Upstream #623: it was loaded as if the API had accepted it, so there was nothing to go back to.
+    let error = json!({"code": "validation_error",
+        "message": "No tool call found for function call output with call_id orphan."});
+    let fake = serve(vec![
+        responses_text("ok"),
+        Reply::Status(400, json!({"error": error}).to_string()),
+        responses_text("ok"),
+    ]);
+    let orphan = json!({"type": "function_call_output", "call_id": "orphan", "output": "invalid"});
+    let (_tmp, root) = edited_offline(&fake, orphan);
+    let mut resumed = agent(&root);
+    resumed.start().unwrap();
+    assert_eq!(resumed.submit("after offline edit", vec![], true).unwrap(), ("replied".into(), "ok".into()));
+    let sent: Vec<String> = fake.requests.lock().unwrap().iter().map(|r| r.body["input"].to_string()).collect();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].contains("orphan") && !sent[2].contains("\"orphan\""), "{}", sent[2]);
+    assert!(sent[2].contains("last accepted transcript was restored") && sent[2].contains("after offline edit"));
+    assert!(!last_good(&root).contains("\"orphan\"") && !json!(transcript(&root)).to_string().contains("\"orphan\""));
+    let meta = meta(&root);
+    assert_eq!((&meta["transcript_edits"], &meta["transcript_edit_pending"]), (&json!(1), &json!(false)));
+    assert_eq!((count(&root, "transcript_edit"), count(&root, "transcript_revert")), (1, 1));
+}
+
+#[test]
+fn a_command_of_the_person_before_a_restart_is_not_an_edit() {
+    let fake = serve(vec![responses_text("ok"), responses_text("after")]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol", "max_turns": 4}), "unused");
+    let mut first = agent(&root);
+    first.start().unwrap();
+    first.submit("first", vec![], true).unwrap();
+    first.add_user_context("I ran this command myself:\n$ true").unwrap();
+    let mut resumed = agent(&root);
+    resumed.start().unwrap();
+    assert_eq!(resumed.submit("second", vec![], true).unwrap(), ("replied".into(), "after".into()));
+    assert!(fake.requests.lock().unwrap()[1].body["input"].to_string().contains("$ true"));
+    assert_eq!((meta(&root)["transcript_edits"].as_i64().unwrap_or(0), count(&root, "transcript_edit")), (0, 0));
+}
+
+#[test]
+fn an_edit_made_while_nothing_ran_counts_once_the_api_accepts_it() {
+    let fake = serve(vec![responses_text("ok"), responses_text("after")]);
+    let (_tmp, root) = edited_offline(&fake, said("user", "offline"));
+    let mut resumed = agent(&root);
+    resumed.start().unwrap();
+    assert!(!json!(resumed.items).to_string().contains("offline"), "not before the next message");
+    assert_eq!(resumed.submit("second", vec![], true).unwrap(), ("replied".into(), "after".into()));
+    assert!(fake.requests.lock().unwrap()[1].body["input"].to_string().contains("offline"));
+    assert!(last_good(&root).contains("offline"));
+    let meta = meta(&root);
+    assert_eq!((&meta["transcript_edits"], &meta["transcript_edit_pending"]), (&json!(1), &json!(false)));
+    assert_eq!(count(&root, "transcript_edit"), 1);
+}

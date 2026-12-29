@@ -265,7 +265,10 @@ fn a_stop_that_lands_after_the_reply_gives_back_what_was_waiting() {
     let fake = serve(vec![responses_text("One."), responses_text("Two.")]);
     let (_work, mut chat) = new_chat(&fake);
     let (tx, over) = std::sync::mpsc::channel();
-    chat.send("start", Arc::new(move || drop(tx.send(())))).unwrap();
+    let report = move || {
+        let _ = tx.send(());
+    };
+    chat.send("start", Arc::new(report)).unwrap();
     // the reply is complete when the worker reports nothing more; the window has not looked at the result yet
     let t0 = Instant::now();
     while over.recv_timeout(Duration::from_millis(500)).is_ok() {
