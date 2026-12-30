@@ -458,7 +458,9 @@ impl Callback {
                 q = Map::new();
                 q.insert("error".into(), json!("missing_code"));
             } else {
-                let _ = conn.write_all(&page(200, "Signed in. You can close this window and return to the terminal."));
+                // The code still has to be exchanged and the account saved after this callback.
+                let text = "You can close this window. Return to Freehand to check your sign-in status.";
+                let _ = conn.write_all(&page(200, text));
             }
             let _ = tx.send(q);
             return;
@@ -753,6 +755,19 @@ mod tests {
         store.save(&data).unwrap();
         assert!(store.has_login());
         assert_eq!(store.access_token(false).unwrap(), "at");
+    }
+
+    #[test]
+    fn the_callback_page_does_not_claim_a_sign_in_that_is_not_saved_yet() {
+        // Upstream #1274: the code is exchanged, and the account saved, only after this page.
+        let callback = Callback::start("s1".into(), 0).unwrap();
+        let mut conn = std::net::TcpStream::connect(("127.0.0.1", callback.port)).unwrap();
+        conn.write_all(format!("GET {CALLBACK_PATH}?state=s1&code=c1 HTTP/1.1\r\n\r\n").as_bytes()).unwrap();
+        let mut page = String::new();
+        conn.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("Return to Freehand"), "{page}");
+        assert!(!page.contains("Signed in"), "{page}");
+        assert_eq!(callback.rx.recv().unwrap()["code"], "c1");
     }
 
     #[test]
