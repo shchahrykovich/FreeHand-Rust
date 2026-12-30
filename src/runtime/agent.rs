@@ -58,6 +58,7 @@ pub const NON_RETRYABLE_CODES: &[&str] = &[
     "chatpass_v2_scope_not_authorized",
     "chatpass_v2_invalid_authorization_context",
     "insufficient_quota",
+    "credit_balance_exhausted",
     "quota_exceeded",
     "usage_limit_reached",
     "billing_hard_limit_reached",
@@ -565,6 +566,8 @@ pub struct Agent {
     pub items: Vec<Value>,
     pub transcript_sha: String,
     pub saved_len: usize,
+    /// `saved_len` when the running model call began: what a mid-turn edit keeps starts here.
+    step_len: Option<usize>,
     pub saved_bytes: usize,
     /// An edited transcript has not yet been accepted by the API.
     pub edited_pending: bool,
@@ -600,10 +603,24 @@ pub struct Agent {
     retry_waited: f64,
     no_stream_options: bool,
     cache: PromptCache,
+    /// This agent holds the session's lock now.
+    lock_held: Arc<AtomicBool>,
     /// Whether the current turn has a person watching; a session can move between an interface and a script.
     interactive: bool,
     /// The one address that offers `persistent`: OpenAI's own. A test puts its fake server here.
     pub persistent_base: String,
+}
+
+/// The session's lock, held until dropped.
+struct SessionLock {
+    _file: FileLock,
+    held: Arc<AtomicBool>,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What a command's wait ended with.
@@ -823,6 +840,7 @@ impl Agent {
             items: vec![],
             transcript_sha: String::new(),
             saved_len: 0,
+            step_len: None,
             saved_bytes: 0,
             edited_pending: false,
             edit_tail: vec![],
@@ -849,6 +867,7 @@ impl Agent {
             retry_waited: 0.0,
             no_stream_options: false,
             cache: PromptCache::default(),
+            lock_held: Arc::default(),
             interactive: true,
             persistent_base: providers::defaults(providers::RESPONSES).0.into(),
         })
@@ -1055,6 +1074,17 @@ each got an error result. Re-run them if still needed."
         added
     }
 
+    /// Write the calls and each tool result to transcript.json before the next step runs: a process killed mid-turn
+    /// then resumes knowing which calls ran, and `repair_tool_pairs` answers the others. The API has not accepted this
+    /// state, so it does not become the last good transcript.
+    fn save_mid_turn(&mut self) -> std::io::Result<()> {
+        self.load_transcript_if_edited("mid-turn");
+        self.save_transcript(false)?;
+        // With an old hash there, this save would look like an offline edit on resume.
+        self.save_meta();
+        Ok(())
+    }
+
     /// A response that a safety classifier stopped ends the turn: none of it is kept or run, and it is not retried.
     pub fn handle_refusal(&mut self, resp: &Value) -> Option<String> {
         let mut details = resp.get("refusal").filter(|v| !v.is_null()).cloned();
@@ -1130,7 +1160,8 @@ each got an error result. Re-run them if still needed."
         if digest == self.transcript_sha {
             return;
         }
-        let tail: Vec<Value> = self.items.get(self.saved_len..).map(<[Value]>::to_vec).unwrap_or_default();
+        let start = self.step_len.filter(|_| when == "mid-turn").unwrap_or(self.saved_len);
+        let mut tail: Vec<Value> = self.items.get(start..).map(<[Value]>::to_vec).unwrap_or_default();
         let items = match transcript_items(&raw) {
             Ok(i) => i,
             Err(e) => {
@@ -1153,8 +1184,10 @@ each got an error result. Re-run them if still needed."
             && items[..before] == old[..]
             && extra.iter().all(images::image_message);
         if !self.edited_pending {
+            // A rejection discards the whole edit, with the calls the editor kept in it.
             self.edit_tail = tail.clone();
         }
+        tail.retain(|item| !items.contains(item)); // those the edited file still has are not added twice
         if append_view {
             self.items.extend(extra.iter().cloned());
         } else {
@@ -1637,7 +1670,7 @@ because waiting does not start a server"),
                     }
                 )
             }
-            _ if s == 402 || exc.code.as_deref() == Some("insufficient_quota") => {
+            _ if s == 402 || matches!(exc.code.as_deref(), Some("insufficient_quota" | "credit_balance_exhausted")) => {
                 format!("{host} says the account has no credit or quota left (HTTP {s}): {detail}")
             }
             403 => format!("{host} refused the request (HTTP 403): {detail}"),
@@ -1729,7 +1762,7 @@ because waiting does not start a server"),
                         force_refresh = true;
                         continue;
                     }
-                    if non_retryable(m.code.as_deref()) {
+                    if non_retryable(m.code.as_deref()) || m.overflow() {
                         return Err(CallFail::Model(m));
                     }
                     // HTTP 5xx has already used its request retries. Only server advice permits another batch.
@@ -1804,16 +1837,21 @@ because waiting does not start a server"),
         Err(CallFail::Model(self.gave_up(last, false)))
     }
 
-    /// The price per token of a request with `input` tokens, or None when the model's price is not known.
-    fn rates(&self, input: i64) -> Option<Value> {
-        let model = self.model();
-        let pr = self
-            .cfg
-            .get("pricing_per_token")
-            .filter(|p| truthy(Some(p)))
-            .cloned()
-            .or_else(|| pricing::lookup(&base_model(&model)).cloned())
-            .or_else(|| pricing::cached_pricing(&model))?;
+    /// The price per token of a request with `input` tokens, or None when the model's price is not known. Without
+    /// `table` only a price in the config counts. `byok`: a call through a router with the person's own key.
+    fn rates(&self, input: i64, table: bool, byok: bool) -> Option<Value> {
+        let listed = || {
+            let model = self.model();
+            let base = base_model(&model);
+            // Routers write claude-sonnet-5.5 for claude-sonnet-5-5.
+            let dotted = byok && base.starts_with("claude-") && base.contains('.');
+            pricing::lookup(&base)
+                .cloned()
+                .or_else(|| pricing::cached_pricing(&model))
+                .or_else(|| pricing::lookup(&base.replace('.', "-")).filter(|_| dotted).cloned())
+        };
+        let configured = self.cfg.get("pricing_per_token").filter(|p| truthy(Some(p))).cloned();
+        let pr = configured.or_else(|| if table { listed() } else { None })?;
         let above = pr.get("long_above").and_then(Value::as_i64).filter(|a| *a != 0).unwrap_or(LONG_CONTEXT_ABOVE);
         Some(if truthy(pr.get("long")) && input > above { pr["long"].clone() } else { pr })
     }
@@ -1826,7 +1864,10 @@ because waiting does not start a server"),
         let written = int(u.get("input_tokens_details").and_then(|d| d.get("cache_write_tokens")));
         let output = int(u.get("output_tokens"));
         let reasoning = int(u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")));
-        let cost = match self.rates(input) {
+        let byok = u.get("byok_cost_usd").is_some();
+        let reported = u.get(if byok { "byok_cost_usd" } else { "cost_usd" }).and_then(Value::as_f64);
+        // The reported total of a call with the person's own key is better than the price table.
+        let cost = match self.rates(input, !byok || reported.is_none(), byok) {
             Some(rate) => {
                 let r = |k: &str| rate.get(k).and_then(Value::as_f64).unwrap_or(0.0);
                 let plain = (input - cached - written).max(0); // neither read from nor written to the cache
@@ -1838,7 +1879,7 @@ because waiting does not start a server"),
                         + output as f64 * r("output"),
                 )
             }
-            None => u.get("cost_usd").and_then(Value::as_f64),
+            None => reported,
         };
         let m = &mut self.meta;
         if cost.is_none() {
@@ -2291,7 +2332,7 @@ because waiting does not start a server"),
         if !(interval > 0.0 && interval < CACHE_LIFETIME.as_secs_f64()) {
             return None;
         }
-        let rates = self.rates(ival(&self.meta, "last_context_tokens"))?;
+        let rates = self.rates(ival(&self.meta, "last_context_tokens"), true, false)?;
         let read = rates.get("cached_input").and_then(Value::as_f64).unwrap_or(0.0);
         let write = rates.get("cache_write").or_else(|| rates.get("input")).and_then(Value::as_f64).unwrap_or(0.0);
         if !(0.0 < read && read < write) {
@@ -2364,14 +2405,26 @@ because waiting does not start a server"),
     }
 
     /// Advisory lock per session directory so two processes (CLI and another interface) cannot corrupt one session.
-    fn session_lock(&self) -> Result<FileLock, TurnError> {
-        match FileLock::try_exclusive(&self.state_dir.join("session.lock"))? {
-            Some(l) => Ok(l),
+    fn session_lock(&self) -> Result<SessionLock, TurnError> {
+        match FileLock::try_exclusive(&self.lock_path())? {
+            Some(file) => {
+                self.lock_held.store(true, Ordering::SeqCst);
+                Ok(SessionLock { _file: file, held: self.lock_held.clone() })
+            }
             None => Err(TurnError::SessionBusy(format!(
                 "session {} is already running in another Freehand process",
                 self.h.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             ))),
         }
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.state_dir.join("session.lock")
+    }
+
+    /// Whether another Freehand runs a turn of this session now.
+    fn locked_elsewhere(&self) -> bool {
+        !self.lock_held.load(Ordering::SeqCst) && FileLock::is_held(&self.lock_path())
     }
 
     // ---- loop -------------------------------------------------------------------------------------------------- //
@@ -2426,8 +2479,8 @@ because waiting does not start a server"),
         self.provider = providers::get(name.as_deref())?;
         self.load_prompt();
         self.meta.insert("src_hash".into(), json!(sha_hex(format!("freehand-rs {RUST_VERSION}").as_bytes())));
-        if resumed {
-            self.repair_tool_pairs();
+        if resumed && !self.locked_elsewhere() {
+            self.repair_tool_pairs(); // the open calls of a turn that runs elsewhere will get their results there
         }
         Ok(resumed)
     }
@@ -2729,6 +2782,7 @@ because waiting does not start a server"),
                 }
             }
             self.observe("model_call", json!({"turn": turn}));
+            self.step_len = Some(self.saved_len);
             let checkpoint = if compaction::enabled(&self.cfg) {
                 Some(compaction::usage_checkpoint(&self.items, self.request_fingerprint()))
             } else {
@@ -2884,7 +2938,6 @@ because waiting does not start a server"),
             self.edited_pending = false; // the API accepted what we sent
             self.edit_tail.clear();
             self.account(&resp);
-            rollback = None;
             if let Some(mut cp) = checkpoint {
                 cp["tokens"] = json!(ival(&self.meta, "last_context_tokens"));
                 self.meta.insert("compaction_usage".into(), cp);
@@ -2915,6 +2968,27 @@ because waiting does not start a server"),
                     ));
                 }
             }
+            if providers::context_exhausted(&resp) {
+                // The input was accepted and is paid for, but there is no usable reply: never go on from a part of one
+                // or run its calls.
+                let is = |it: &Value, k: &str, v: &str| it.get(k).and_then(Value::as_str) == Some(v);
+                let kept = |it: &Value| is(it, "role", "user") || (persistent && is(it, "type", "reasoning_deadline"));
+                self.items.extend(new_items.into_iter().filter(kept));
+                if let Some(entries) = &transformations {
+                    self.provider.prune_transformations(&mut self.items, entries, &[]);
+                }
+                self.save_transcript(true)?;
+                self.save_meta();
+                if rollback.is_none() {
+                    // A rejected summary goes back to the input accepted here.
+                    rollback = self.compact(true)?;
+                    if rollback.is_some() {
+                        continue;
+                    }
+                }
+                return Ok(("context_full".into(), self.context_full()));
+            }
+            rollback = None;
             let new_reasoning: Vec<String> = new_items
                 .iter()
                 .filter(|it| it.get("type").and_then(Value::as_str) == Some("reasoning"))
@@ -2967,6 +3041,9 @@ because waiting does not start a server"),
                 self.journal("assistant", json!({"text": reply}));
             }
             let n_calls = calls.len();
+            if n_calls > 0 {
+                self.save_mid_turn()?; // the calls are on disk before any of them runs
+            }
             for (k, call) in calls.into_iter().enumerate() {
                 let k = k + 1;
                 self.check_cancel()?;
@@ -3013,7 +3090,11 @@ because waiting does not start a server"),
                 }
                 let result = result.unwrap_or_default();
                 let item = self.provider.tool_result(&call_id, &result);
+                if self.edited_pending {
+                    self.edit_tail.push(item.clone()); // an earlier command of this reply edited the transcript
+                }
                 self.items.push(item);
+                self.save_mid_turn()?; // and the result, before the next step or a crash
                 self.observe("tool_end", json!({"name": name, "args": args, "result": result}));
             }
             self.load_transcript_if_edited("mid-turn"); // edited through bash during this turn: keep the edit

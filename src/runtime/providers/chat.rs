@@ -210,6 +210,10 @@ fn ends_any(s: &str, suffixes: &[&str]) -> bool {
     suffixes.iter().any(|p| s.ends_with(p))
 }
 
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 /// (host, model lowercased, model slug without provider prefix or @account).
 pub fn target(api_base: &str, model: &str) -> (String, String, String) {
     let host = host_of(api_base);
@@ -255,11 +259,13 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
         m.insert(k.into(), v);
     };
     let thinking = |t: &str| json!({"type": t});
+    let google = domain_matches(host, "generativelanguage.googleapis.com");
     if host.contains("openrouter.ai") {
         put(&mut out, "reasoning", json!({"effort": if off { "none" } else { &eff }}));
     } else if host.ends_with(".mistral.ai") && slug.starts_with("deepseek-v4") {
         put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
-    } else if host.ends_with("deepseek.com") || starts_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"])
+    } else if domain_matches(host, "deepseek.com")
+        || starts_any(slug, &["deepseek-reasoner", "deepseek-v3.2", "deepseek-v4"])
     {
         if off {
             put(&mut out, "thinking", thinking("disabled"));
@@ -330,7 +336,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
         } else if starts_any(slug, &["mistral-medium-26", "mistral-medium-3"]) {
             put(&mut out, "reasoning_effort", json!(if off { "none" } else { &eff }));
         }
-    } else if host.ends_with("groq.com") && starts_any(slug, &["gpt-oss", "qwen3"]) {
+    } else if domain_matches(host, "groq.com") && starts_any(slug, &["gpt-oss", "qwen3"]) {
         if off {
             if slug.starts_with("qwen3") {
                 put(&mut out, "reasoning_effort", json!("none"));
@@ -338,7 +344,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
         } else {
             put(&mut out, "reasoning_effort", json!(eff));
         }
-    } else if (host.contains("generativelanguage.googleapis.com")
+    } else if (google
         || starts_any(
             slug,
             &[
@@ -356,7 +362,7 @@ pub fn effort_fields(effort: &Value, host: &str, slug: &str) -> Map<String, Valu
                 "qwen4",
             ],
         ))
-        && !(off && host.contains("generativelanguage.googleapis.com"))
+        && !(off && google)
     {
         put(&mut out, "reasoning_effort", json!(eff));
     }
@@ -645,6 +651,12 @@ impl Chat {
         });
         if let Some(c) = u.get("cost").filter(|c| c.is_number()) {
             out["cost_usd"] = json!(c.as_f64().unwrap_or(0.0));
+        }
+        if u.get("is_byok") == Some(&json!(true)) {
+            let upstream = u.get("cost_details").and_then(|d| d.get("upstream_inference_cost")).and_then(Value::as_f64);
+            let fee = out.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+            // The router's fee alone is not the total of a call with the person's own key.
+            out["byok_cost_usd"] = json!(upstream.filter(|c| *c >= 0.0).map(|c| fee + c));
         }
         out
     }
@@ -1036,6 +1048,19 @@ mod tests {
         );
         assert!(effort_fields(&json!("none"), "generativelanguage.googleapis.com", "gemini-4-neon").is_empty());
         assert!(effort_fields(&Value::Null, "x", "gpt-6").is_empty());
+        // Upstream #1255: another domain that only ends in the service's name is not the service.
+        for (domain, model, expected) in [
+            ("deepseek.com", "custom", json!({"thinking": {"type": "enabled"}})),
+            ("groq.com", "gpt-oss", json!({"reasoning_effort": "high"})),
+            ("generativelanguage.googleapis.com", "custom", json!({"reasoning_effort": "high"})),
+        ] {
+            for host in [domain.to_string(), format!("api.{domain}")] {
+                assert_eq!(json!(effort_fields(&e, &host, model)), expected, "{host}");
+            }
+            for host in [format!("other{domain}"), format!("{domain}.example")] {
+                assert!(effort_fields(&e, &host, model).is_empty(), "{host}");
+            }
+        }
         assert!(effort_fields(&e, "localhost", "llama3").is_empty());
     }
 

@@ -193,6 +193,17 @@ pub fn get(name: Option<&str>) -> Result<Arc<dyn Provider>, String> {
     }
 }
 
+/// Whether the context window was full before the reply was finished. Another request cannot continue such a reply, as
+/// it can one that reached the output limit.
+pub fn context_exhausted(resp: &Value) -> bool {
+    let reason = resp.get("incomplete_details").and_then(|d| d.get("reason")).and_then(Value::as_str);
+    resp.get("status").and_then(Value::as_str) == Some("incomplete")
+        && matches!(
+            reason,
+            Some("model_context_window_exceeded" | "context_window_exceeded" | "context_length_exceeded")
+        )
+}
+
 /// Default API base and key variable of a provider name, without building one.
 pub fn defaults(name: &str) -> (&'static str, &'static str) {
     match get(Some(name)) {

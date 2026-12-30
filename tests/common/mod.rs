@@ -65,6 +65,8 @@ impl Req {
 pub enum Reply {
     Sse(String),
     Status(u16, String),
+    /// The same with a Retry-After header, in seconds.
+    RetryAfter(u16, u32, String),
     /// A stream of `head` and then only `beat`, every 20 ms, until the client hangs up (or for 12 s).
     Stall {
         head: String,
@@ -191,6 +193,9 @@ pub fn serve(replies: Vec<Reply>) -> Fake {
                     close\r\n\r\n{text}"
                 ),
                 Some(Reply::Status(code, text)) => json_reply(code, &text),
+                Some(Reply::RetryAfter(code, wait, text)) => {
+                    json_reply(code, &text).replacen("\r\n", &format!("\r\nRetry-After: {wait}\r\n"), 1)
+                }
                 None => "HTTP/1.1 500 Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
             };
             let _ = stream.write_all(out.as_bytes());

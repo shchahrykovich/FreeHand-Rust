@@ -106,6 +106,14 @@ impl FileLock {
         Ok(FileLock { file })
     }
 
+    /// Whether someone else holds the lock now. It creates no file: a lock that was never taken is free.
+    pub fn is_held(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else { return false };
+        let shared = flock(&file, libc::LOCK_SH | libc::LOCK_NB);
+        // Closing the file gives the lock back.
+        matches!(shared, Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK))
+    }
+
     /// The lock now, or None when another process holds it.
     pub fn try_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
         let file = Self::open(path)?;
