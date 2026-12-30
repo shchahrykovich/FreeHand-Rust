@@ -659,6 +659,15 @@ mod tests {
     }
 
     #[test]
+    fn a_table_row_without_its_outer_pipes_stays_in_the_table() {
+        // Upstream #1186
+        let b = parse("| a | b |\n|---|---|\n1 | 2\n| 3 | 4 |\n\nafter");
+        let Block::Table { rows, .. } = &b[0] else { panic!("{b:?}") };
+        assert_eq!(rows.iter().map(|r| r[0][0].text.as_str()).collect::<Vec<_>>(), ["1", "3"]);
+        assert!(matches!(&b[1], Block::Paragraph(_)), "{b:?}");
+    }
+
+    #[test]
     fn lists_tables_and_code_blocks_are_blocks() {
         let md = "| Function | What |\n| --- | --- |\n| `slugify` | joins |\n\n1. split\n2. return `0`\n\n\
                   ```python\ndef f():\n    pass\n```\n\n- [x] done\n- [ ] not yet\n";

@@ -951,7 +951,17 @@ pub fn create(
     cwd: Option<&Path>,
     interactive: bool,
     overrides: &Map<String, Value>,
+    project: bool,
+) -> std::io::Result<PathBuf> {
+    create_with(cwd, interactive, project, |cwd| new_config(cwd, interactive, overrides))
+}
+
+/// `create` with the config that *config* gives for the session's folder, for example the one a window has shown.
+pub fn create_with(
+    cwd: Option<&Path>,
+    interactive: bool,
     mut project: bool,
+    config: impl FnOnce(&Path) -> Map<String, Value>,
 ) -> std::io::Result<PathBuf> {
     let sid = format!("{}-{}", util::strftime_local("%Y%m%d-%H%M%S"), uuid_hex(6));
     let d = sessions_dir().join(&sid);
@@ -966,7 +976,7 @@ pub fn create(
         }
     };
     std::fs::write(d.join("prompt.md"), format!("{PROMPT}{}", if interactive { INTERACTIVE_NOTE } else { "" }))?;
-    let mut config = new_config(&cwd, interactive, overrides);
+    let mut config = config(&cwd);
     // Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     // project skills out of the context.
     if !config.contains_key("project_instructions") {

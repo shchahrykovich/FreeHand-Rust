@@ -145,6 +145,30 @@ fn model_and_effort_chosen_before_the_first_message_are_used() {
 }
 
 #[test]
+fn the_first_message_uses_the_model_shown_and_not_a_default_chosen_meanwhile() {
+    // Upstream #1246: another window or the terminal can change the default between the last look and Send.
+    let fake = serve(vec![responses_text("ok")]);
+    setup();
+    let work = tempfile::tempdir().unwrap();
+    let mut shown = overrides(&fake);
+    shown.remove("model");
+    let before = freehand::session::load_settings().get("model").cloned().unwrap_or(json!("gpt-6.1-sol"));
+    freehand::session::save_setting("model", json!("gpt-6.1-sol")).unwrap();
+    let cwd = work.path().canonicalize().unwrap();
+    freehand::session::set_trust(&cwd, true).unwrap();
+    let mut chat = Chat::new_with(&cwd, true, shown);
+    assert_eq!(chat.model(), "gpt-6.1-sol");
+    freehand::session::save_setting("model", json!("gpt-6.2-astra")).unwrap();
+    let sent = chat.send("hi", nothing());
+    freehand::session::save_setting("model", before).unwrap();
+    sent.unwrap();
+    wait(&mut chat);
+    assert_eq!(fake.requests.lock().unwrap()[0].body["model"], "gpt-6.1-sol");
+    assert_eq!(chat.model(), "gpt-6.1-sol");
+    assert_eq!(chat.cfg["workdir"], json!(cwd.to_string_lossy()));
+}
+
+#[test]
 fn a_conversation_in_no_folder_gets_a_workspace_of_its_own() {
     let fake = serve(vec![responses_text("Done.")]);
     setup();

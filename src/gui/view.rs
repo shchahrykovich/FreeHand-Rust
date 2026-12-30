@@ -104,7 +104,11 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
     let chat = s.chat;
     let key = chat.dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let busy = chat.busy();
-    let doing = if chat.waits_for_answer() { "Waiting for your answer" } else { "Working" };
+    let doing = match chat {
+        c if c.stopping() => "Stopping…".into(),
+        c if c.waits_for_answer() => "Waiting for your answer".into(),
+        c => c.conv.doing(),
+    };
     ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).id_salt(("conv", &key)).show(ui, |ui| {
         column(ui, 32.0, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -127,7 +131,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                     }
                     Entry::Work(w) => {
                         ended = w.ended;
-                        work(ui, w, Id::unique(("work", &key, i)), &s, doing, &p);
+                        work(ui, w, Id::unique(("work", &key, i)), &s, &doing, &p);
                     }
                     Entry::Reply(text) => {
                         ui.add_space(12.0);
@@ -230,7 +234,7 @@ fn event(ui: &mut Ui, text: &str, warn: bool, p: &Palette) {
     });
 }
 
-/// "Working · 12s", a light passing over it (`.working`, `.shimmer`).
+/// "Thinking · 12s", a light passing over it (`.working`, `.shimmer`).
 fn working(ui: &mut Ui, text: &str, p: &Palette) {
     ui.add_space(14.0);
     let t = ui.input(|i| i.time) as f32;
@@ -360,7 +364,7 @@ fn reply_foot(ui: &mut Ui, text: &str, dir: Option<PathBuf>, ended: Option<f64>,
 }
 
 /// A turn's work (`.turn`): one line, "Worked for 22s ›", that opens onto its steps. While the model works the
-/// steps are shown, with "Working · 3s" under them.
+/// steps are shown, with "Thinking · 3s" under them.
 fn work(ui: &mut Ui, w: &Work, id: Id, s: &Shown, doing: &str, p: &Palette) {
     let (thinking, now) = (s.thinking, s.now);
     let running = w.ended.is_none();

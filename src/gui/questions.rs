@@ -8,7 +8,7 @@ use super::view::{icon_button, line, Action};
 use crate::chat::Chat;
 use crate::questions::{Question, Request};
 use eframe::egui;
-use egui::{Align, Color32, CornerRadius, Frame, Id, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui};
+use egui::{Align, Color32, Frame, Id, Key, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui};
 
 /// What the person has chosen and typed in a card so far.
 #[derive(Clone)]
@@ -46,11 +46,18 @@ pub fn cards(ui: &mut Ui, chat: &Chat, actions: &mut Vec<Action>) {
         return;
     }
     let p = theme::pal(ui);
+    let held = requests.iter().any(|r| r.wait);
     let max = (ui.ctx().content_rect().height() * 0.46).max(120.0);
     egui::ScrollArea::vertical().id_salt("questions").max_height(max).auto_shrink([false, true]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, request) in requests.iter().enumerate() {
-            let drafted = ui.push_id(&request.id, |ui| card(ui, request, i == 0, chat.busy(), actions, &p)).inner;
+            let note = match request.wait {
+                true => "Waiting for your answer.",
+                false if held => "Waiting for the answer to another question.",
+                false if chat.busy() => "Still working. Answer when you can.",
+                false => "Answer to continue from here.",
+            };
+            let drafted = ui.push_id(&request.id, |ui| card(ui, request, i == 0, note, actions, &p)).inner;
             chat.questions.draft(&request.id, drafted);
             ui.add_space(6.0);
         }
@@ -58,17 +65,15 @@ pub fn cards(ui: &mut Ui, chat: &Chat, actions: &mut Vec<Action>) {
     ui.add_space(2.0);
 }
 
-/// One request; true when the person has begun to answer it.
-fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut Vec<Action>, p: &Palette) -> bool {
+/// One request, with *note* on what the model does meanwhile; true when the person has begun to answer it.
+fn card(ui: &mut Ui, request: &Request, first: bool, note: &str, actions: &mut Vec<Action>, p: &Palette) -> bool {
     let id = Id::unique(("question", &request.id));
     let mut state = ui.ctx().data(|d| d.get_temp::<Card>(id)).unwrap_or_else(|| Card::new(request, first));
     let count = request.questions.len();
-    let frame = if state.open {
-        Frame::new().fill(p.raised).stroke(Stroke::new(1.0, p.hair)).inner_margin(Margin::symmetric(8, 8))
-    } else {
-        Frame::new().inner_margin(Margin::symmetric(8, 0))
-    };
-    frame.corner_radius(CornerRadius::same(theme::RADIUS_L)).show(ui, |ui| {
+    // an open card has a line on its left and no ground of its own (`.question-card`)
+    let open = state.open;
+    let margin = if open { Margin { left: 14, ..Margin::ZERO } } else { Margin::symmetric(8, 0) };
+    let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
         ui.set_width(ui.available_width());
         head(ui, request, &mut state, p);
         if !state.open {
@@ -97,18 +102,16 @@ fn card(ui: &mut Ui, request: &Request, first: bool, busy: bool, actions: &mut V
             if button(ui, if count > 1 { "Skip all" } else { "Skip" }, false, p) {
                 actions.push(Action::Answer(request.id.clone(), None));
             }
-            let note = match (count > 1, request.wait, busy) {
-                (true, ..) => "",
-                (_, true, _) => "Waiting for your answer.",
-                (_, _, true) => "Still working. Answer when you can.",
-                _ => "Answer to continue from here.",
-            };
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
                 ui.add_space(8.0);
                 ui.label(RichText::new(note).font(theme::font(theme::S)).color(p.muted));
             });
         });
     });
+    if open {
+        let rect = shown.response.rect;
+        ui.painter().vline(rect.left() + 1.0, rect.y_range(), Stroke::new(2.0, p.hair));
+    }
     let drafted = (0..count).any(|i| !state.answer(request, i).is_empty());
     ui.ctx().data_mut(|d| d.insert_temp(id, state));
     drafted
@@ -125,7 +128,7 @@ fn head(ui: &mut Ui, request: &Request, state: &mut Card, p: &Palette) {
         let title = &request.questions[state.at].title;
         let (left, right) = (22.0, if pager { 4.0 } else { 26.0 });
         let galley = if state.open {
-            ui.fonts_mut(|f| f.layout(title.clone(), theme::font_semibold(theme::L), p.ink, width - left - right))
+            ui.fonts_mut(|f| f.layout(title.clone(), theme::font_semibold(theme::XL), p.ink, width - left - right))
         } else {
             let answer = state.answer(request, state.at);
             let text = if answer.is_empty() { title.clone() } else { format!("{title} · {answer}") };
@@ -312,6 +315,20 @@ mod tests {
         s.frame(vec![egui::Event::Text(" demo.json ".into())]);
         s.key(Key::Enter);
         assert_eq!(s.actions, [Action::Answer("a".into(), Some(vec!["JSON".into(), "demo.json".into()]))]);
+    }
+
+    #[test]
+    fn every_card_says_whether_the_model_waits_for_it() {
+        let two: &[(&str, &[&str])] = &[("Format?", &["CSV"]), ("File name?", &[])];
+        assert!(Screen::new(vec![request("a", true, two)]).shows("Waiting for your answer."));
+        assert!(Screen::new(vec![request("a", false, two)]).shows("Answer to continue from here."));
+        // the model is held up by the other card, so this one neither continues nor lets it work
+        let mut s = Screen::new(vec![request("a", false, two), request("b", true, &[("B?", &[])])]);
+        if !s.shows("Next") {
+            s.click("Format?"); // folded: the question the model waits for comes first
+        }
+        assert!(s.shows("Next") && !s.shows("Answer to continue from here."), "{:?}", s.texts);
+        assert!(s.shows("Waiting for the answer to another question."), "{:?}", s.texts);
     }
 
     #[test]

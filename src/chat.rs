@@ -232,7 +232,13 @@ impl Chat {
         }
         if self.dir.is_none() {
             let cwd = (!self.loose).then_some(self.cwd.as_path());
-            let d = session::create(cwd, true, &self.overrides, self.project).map_err(|e| e.to_string())?;
+            // The config shown under the message box: another window can have changed the defaults since.
+            let mut shown = self.cfg.clone();
+            let config = |cwd: &Path| {
+                shown.insert("workdir".into(), json!(cwd.to_string_lossy()));
+                shown
+            };
+            let d = session::create_with(cwd, true, self.project, config).map_err(|e| e.to_string())?;
             let opened = Chat::open(&d)?;
             let conv = std::mem::take(&mut self.conv);
             *self = opened;
@@ -314,7 +320,7 @@ impl Chat {
     /// Answer the model's questions, or skip them (None). An answer the model does not wait for goes to it as a
     /// message: into the running turn, or as the start of a new one.
     pub fn answer(&mut self, id: &str, answers: Option<Vec<String>>, notify: Notify) -> Result<(), String> {
-        if self.busy() && self.shared.as_ref().is_some_and(|s| s.is_cancelled()) {
+        if self.stopping() {
             return Err("This turn is stopping.".into());
         }
         if let Some((request, text)) = self.questions.answer(id, answers.as_deref())? {
@@ -324,6 +330,11 @@ impl Chat {
             }
         }
         Ok(())
+    }
+
+    /// The person pressed Stop and the turn has not ended yet.
+    pub fn stopping(&self) -> bool {
+        self.busy() && self.shared.as_ref().is_some_and(|s| s.is_cancelled())
     }
 
     /// The model works on nothing until the person answers.

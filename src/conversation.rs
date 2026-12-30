@@ -76,9 +76,36 @@ pub enum Step {
     Event { text: String, warn: bool },
 }
 
+impl Step {
+    /// The description of a tool that runs now; empty when it has none.
+    fn running(&self) -> Option<&str> {
+        match self {
+            Step::Command { description, status: None, .. } => Some(description),
+            Step::Question { status: None, .. } => Some(""),
+            _ => None,
+        }
+    }
+}
+
+/// What the model is at while no tool runs.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Phase {
+    #[default]
+    Thinking,
+    Writing,
+    /// Until the first sign of an answer, not only until the new request has begun.
+    Retrying,
+}
+
 fn tool_step(args: &Value) -> Step {
     Step::Command {
-        description: s(args, "description").to_string(),
+        description: s(args, "description")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect(),
         command: s(args, "command").to_string(),
         output: String::new(),
         status: None,
@@ -152,6 +179,7 @@ pub struct Conversation {
     asked: HashMap<String, String>,
     /// The running turn streamed reply text (a reply sent whole is added when the turn ends).
     streamed: bool,
+    phase: Phase,
 }
 
 impl Conversation {
@@ -318,6 +346,7 @@ impl Conversation {
         self.end_work(crate::util::now());
         self.entries.push(Entry::User { text: text.to_string(), queued, shared: false });
         self.streamed = false;
+        self.phase = Phase::Thinking;
     }
 
     /// "Try again" was taken up: the failure it answers is over.
@@ -326,6 +355,7 @@ impl Conversation {
             self.entries.pop();
         }
         self.streamed = false;
+        self.phase = Phase::Retrying;
     }
 
     /// The person ran a command and shared its output.
@@ -340,8 +370,15 @@ impl Conversation {
             "model_call" => {
                 self.end_thought(now);
                 self.replying = false;
+                if self.phase != Phase::Retrying {
+                    self.phase = Phase::Thinking;
+                }
             }
             "stream" => {
+                self.phase = match s(data, "event") {
+                    "response.output_text.delta" => Phase::Writing,
+                    _ => Phase::Thinking,
+                };
                 let delta = data.get("data").and_then(|d| d.get("delta")).and_then(Value::as_str).unwrap_or("");
                 match s(data, "event") {
                     "response.output_text.delta" if !delta.is_empty() => {
@@ -373,6 +410,7 @@ impl Conversation {
             "tool_start" => {
                 self.end_thought(now);
                 self.replying = false;
+                self.phase = Phase::Thinking; // what follows once the tool has returned
                 let step = self.tool_step(s(data, "name"), &data["args"]);
                 self.work(now).steps.push(step);
             }
@@ -391,6 +429,7 @@ impl Conversation {
                     data.get("wait_s").and_then(Value::as_f64).unwrap_or(0.0)
                 );
                 self.work(now).steps.push(Step::Event { text, warn: true });
+                self.phase = Phase::Retrying;
             }
             "transcript_edit" => {
                 let text = edit_text(data, "before", "after");
@@ -410,6 +449,7 @@ impl Conversation {
             "turn_resume" => self.resumed(),
             "delivered" => {
                 self.end_work(now);
+                self.phase = Phase::Thinking;
                 self.entries.push(Entry::User { text: s(data, "text").to_string(), queued: true, shared: false });
             }
             _ => {}
@@ -433,6 +473,22 @@ impl Conversation {
             }),
         }
         self.streamed = false;
+        self.phase = Phase::Thinking;
+    }
+
+    /// What the live line says: the description of the running tool, else whether the model thinks or writes.
+    pub fn doing(&self) -> String {
+        let running = match self.entries.last() {
+            Some(Entry::Work(w)) if w.ended.is_none() => w.steps.iter().rev().find_map(Step::running),
+            _ => None,
+        };
+        match (running, self.phase) {
+            (Some(""), _) => "Working".into(),
+            (Some(description), _) => description.into(),
+            (_, Phase::Thinking) => "Thinking".into(),
+            (_, Phase::Writing) => "Writing".into(),
+            (_, Phase::Retrying) => "Retrying…".into(),
+        }
     }
 
     /// The model's latest text.
@@ -490,6 +546,35 @@ mod tests {
         );
         assert_eq!(w.label(0.0), "Worked for 10s");
         assert_eq!(c.entries[2], Entry::Reply("Added it.".into()), "a streamed reply is not added twice");
+    }
+
+    #[test]
+    fn the_live_line_says_what_the_model_is_at() {
+        // Upstream #1285: thinking, writing, a running tool and a retry are told apart.
+        let mut c = Conversation::default();
+        c.sent("go", false);
+        assert_eq!(c.doing(), "Thinking");
+        c.apply("model_call", &json!({"turn": 1}), 1.0);
+        c.apply("retry", &json!({"reason": "HTTP 500", "wait_s": 2.0}), 1.0);
+        assert_eq!(c.doing(), "Retrying…");
+        c.apply("stream", &delta("response.reasoning_summary_text.delta", "Look"), 2.0);
+        assert_eq!(c.doing(), "Thinking", "the model answers again");
+        c.apply("stream", &delta("response.output_text.delta", "I look."), 3.0);
+        assert_eq!(c.doing(), "Writing");
+        let start = |args: Value| json!({"name": "bash", "args": args});
+        let long = format!("  List\n the  files {}", "x".repeat(200));
+        c.apply("tool_start", &start(json!({"command": "ls", "description": long})), 4.0);
+        assert!(c.doing().starts_with("List the files xxx") && c.doing().chars().count() == 120, "{}", c.doing());
+        c.apply("tool_end", &json!({"name": "bash", "result": "[exit 0, 0.0s]"}), 5.0);
+        assert_eq!(c.doing(), "Thinking", "a finished step does not own the line");
+        c.apply("tool_start", &start(json!({"command": "ls"})), 6.0);
+        assert_eq!(c.doing(), "Working");
+        c.finished("error", "HTTP 500", 7.0);
+        c.apply("turn_resume", &json!({}), 8.0);
+        c.apply("model_call", &json!({"turn": 2}), 8.0);
+        assert_eq!(c.doing(), "Retrying…", "a request that has begun is not an answer yet");
+        c.apply("stream", &json!({"event": "response.created", "data": {}}), 9.0);
+        assert_eq!(c.doing(), "Thinking");
     }
 
     #[test]
