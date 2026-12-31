@@ -36,11 +36,12 @@ pub fn save_config(agent: &Agent, dir: &Path, keys: &[&str]) {
     let _ = util::write_json_ascii(&path, &data);
 }
 
-/// Switch a session to another model. With a gateway the model's name picks the API; otherwise the session stays on
-/// its own API. The default model of new sessions changes too when they use the same API.
+/// Switch a session to another model. With a gateway (the session's own: its settings were saved with it) the model's
+/// name picks the API; otherwise the session stays on its own API. The default model of new sessions changes too when
+/// they use the same API.
 pub fn switch_model(agent: &mut Agent, dir: &Path, model: &str) -> Result<(), String> {
-    let target = match session::gateway() {
-        Some(gw) => session::gateway_route(model, &gw),
+    let target = match agent.cfg.get("gateway").and_then(Value::as_object).filter(|gw| !gw.is_empty()) {
+        Some(gw) => session::gateway_route(model, gw)?,
         None => Map::new(),
     };
     let provider = target.get("provider").and_then(Value::as_str).unwrap_or(agent.provider.name()).to_string();
@@ -109,6 +110,8 @@ pub struct Chat {
     notify: Option<Notify>,
     /// Model and effort chosen before the session exists.
     overrides: Map<String, Value>,
+    /// Why the settings give no config to a new conversation.
+    unusable: Option<String>,
     /// The next message is the session's first: it carries the context block.
     fresh: bool,
     /// In no folder: the first message gives the session a workspace of its own.
@@ -123,12 +126,16 @@ impl Chat {
 
     /// A new conversation with settings of its own (model, effort, API), as `freehand --model …` gives them.
     pub fn new_with(cwd: &Path, project: bool, overrides: Map<String, Value>) -> Chat {
+        let (cfg, unusable) = match session::new_config(cwd, true, &overrides) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (overrides.clone(), Some(e)),
+        };
         Chat {
             dir: None,
             cwd: cwd.to_path_buf(),
             project,
             conv: Conversation::default(),
-            cfg: session::new_config(cwd, true, &overrides),
+            cfg,
             status: String::new(),
             title: String::new(),
             queued: vec![],
@@ -140,6 +147,7 @@ impl Chat {
             rx: None,
             notify: None,
             overrides,
+            unusable,
             fresh: true,
             loose: false,
         }
@@ -191,6 +199,7 @@ impl Chat {
             rx: None,
             notify: None,
             overrides: Map::new(),
+            unusable: None,
             fresh,
             loose: false,
         })
@@ -214,7 +223,23 @@ impl Chat {
 
     /// Why a call would fail now (no sign-in, no key), for a banner.
     pub fn credentials_problem(&self) -> Option<String> {
-        session::credentials_problem(&self.cfg)
+        match &self.unusable {
+            Some(_) => None, // the config that would say it is missing
+            None => session::credentials_problem(&self.cfg),
+        }
+    }
+
+    /// What is wrong with the settings of a conversation that is not started yet.
+    pub fn settings_problem(&self) -> Option<&str> {
+        self.unusable.as_deref()
+    }
+
+    /// Take the settings and *overrides* for a conversation that is not started yet.
+    fn configure(&mut self, overrides: Map<String, Value>) -> Result<(), String> {
+        self.cfg = session::new_config(&self.cwd, true, &overrides)?;
+        self.overrides = overrides;
+        self.unusable = None;
+        Ok(())
     }
 
     /// Send a message: start a turn, or queue the message while one runs.
@@ -231,6 +256,9 @@ impl Chat {
             return Ok(());
         }
         if self.dir.is_none() {
+            if self.unusable.is_some() {
+                self.configure(self.overrides.clone())?; // the person may have mended the file since
+            }
             let cwd = (!self.loose).then_some(self.cwd.as_path());
             // The config shown under the message box: another window can have changed the defaults since.
             let mut shown = self.cfg.clone();
@@ -430,12 +458,13 @@ impl Chat {
             }
             (None, Some(_)) => return Err("Wait until the model has finished, or stop it.".into()),
             (_, None) => {
-                self.overrides.insert("model".into(), json!(model));
-                self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+                let mut overrides = self.overrides.clone();
+                overrides.insert("model".into(), json!(model));
+                self.configure(overrides.clone())?;
                 if self.effort() == "persistent" && !session::model_efforts(&self.cfg).contains(&"persistent") {
                     // chosen for the model before this one
-                    self.overrides.insert("reasoning_effort".into(), default_config()["reasoning_effort"].clone());
-                    self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+                    overrides.insert("reasoning_effort".into(), default_config()["reasoning_effort"].clone());
+                    self.configure(overrides)?;
                 }
             }
         }
@@ -451,8 +480,9 @@ impl Chat {
             }
             (None, Some(_)) => return Err("Wait until the model has finished, or stop it.".into()),
             (_, None) => {
-                self.overrides.insert("reasoning_effort".into(), json!(level));
-                self.cfg = session::new_config(&self.cwd, true, &self.overrides);
+                let mut overrides = self.overrides.clone();
+                overrides.insert("reasoning_effort".into(), json!(level));
+                self.configure(overrides)?;
             }
         }
         Ok(())

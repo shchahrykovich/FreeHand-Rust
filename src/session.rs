@@ -509,33 +509,75 @@ pub fn gateway() -> Option<Map<String, Value>> {
     load_settings().get("gateway").and_then(Value::as_object).filter(|g| truthy(g.get("api_base"))).cloned()
 }
 
-pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Map<String, Value> {
-    let base = gw.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/').to_string();
-    let mut route = Map::new();
-    let (provider, api_base) = if model.contains("claude-") {
-        let b = gw
-            .get("anthropic_api_base")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(&base).to_string());
-        (ANTHROPIC, b)
-    } else if model.contains("gemini-") {
-        (CHAT, base.clone())
-    } else {
-        (RESPONSES, base.clone())
+fn check_model_providers(rules: Option<&Value>) -> Result<Map<String, Value>, String> {
+    let Some(rules) = rules else { return Ok(Map::new()) };
+    let valid = |(pattern, provider): (&String, &Value)| {
+        (1..=1000).contains(&pattern.chars().count())
+            && pattern.trim() == pattern
+            && !pattern.strip_suffix('*').unwrap_or(pattern).contains('*')
+            && [RESPONSES, CHAT, ANTHROPIC].iter().any(|p| provider == p)
     };
-    route.insert("provider".into(), json!(provider));
-    if provider != ANTHROPIC {
-        route.insert("api_base".into(), json!(api_base));
+    match rules.as_object() {
+        Some(rules) if rules.iter().all(valid) => Ok(rules.clone()),
+        _ => Err("gateway.model_providers must map model IDs or prefixes ending in * to openai-responses, \
+            openai-chat or anthropic."
+            .into()),
     }
+}
+
+/// Whether a gateway most likely serves a model through Chat Completions. A gateway can prefix a model with a
+/// deployment name: match whole family names, including versions like Qwen3.
+fn is_chat_family(slug: &str) -> bool {
+    static FAMILY: OnceLock<Regex> = OnceLock::new();
+    let family = FAMILY.get_or_init(|| {
+        Regex::new(
+            r"(?ix) (?:^|[-._])
+            (?:deepseek|kimi|moonshot|qwen|qwq|glm|chatglm|minimax|grok|gpt-oss|llama|gemma|phi|
+               mistral|mixtral|codestral|devstral|ministral|pixtral)
+            (?:$|[-._:0-9])",
+        )
+        .unwrap()
+    });
+    family.is_match(slug)
+}
+
+/// Match the picker's id, before account pinning. The order of the keys must not decide between overlapping prefixes.
+fn gateway_provider(model: &str, gw: &Map<String, Value>) -> Result<String, String> {
+    let rules = check_model_providers(gw.get("model_providers"))?;
+    let prefix = |key: &str| key.strip_suffix('*').is_some_and(|start| model.starts_with(start));
+    let rule = rules
+        .get(model)
+        .or_else(|| rules.iter().filter(|(key, _)| prefix(key)).max_by_key(|(key, _)| key.len()).map(|(_, v)| v));
+    if let Some(provider) = rule.and_then(Value::as_str) {
+        return Ok(provider.to_string());
+    }
+    // Keep the original Claude and Gemini routes. For other families ignore the namespace and pinned account.
+    let low = model.to_lowercase();
+    let slug = model.split('@').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+    let provider = match low {
+        _ if low.contains("claude-") => ANTHROPIC,
+        _ if low.contains("gemini-") || is_chat_family(slug) => CHAT,
+        _ => RESPONSES,
+    };
+    Ok(provider.to_string())
+}
+
+/// Keep the gateway key and account pins across protocols. The Messages API's client adds /v1 itself. An error says
+/// what is wrong with the person's `model_providers`.
+pub fn gateway_route(model: &str, gw: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let provider = gateway_provider(model, gw)?;
+    let mut base = gw.get("api_base").and_then(Value::as_str).unwrap_or("").trim_end_matches('/');
+    if provider == ANTHROPIC {
+        let own = gw.get("anthropic_api_base").and_then(Value::as_str).filter(|s| !s.is_empty());
+        base = own.unwrap_or_else(|| base.strip_suffix("/v1").unwrap_or(base));
+    }
+    let mut route = Map::new();
+    route.insert("provider".into(), json!(provider));
+    route.insert("api_base".into(), json!(base));
     route.insert("api_key_env".into(), gw.get("api_key_env").cloned().unwrap_or(Value::Null));
     route.insert("auth".into(), json!("api_key"));
     route.insert("accounts".into(), gw.get("accounts").cloned().unwrap_or(Value::Null));
-    if provider == ANTHROPIC {
-        route.insert("api_base".into(), json!(api_base));
-    }
-    route
+    Ok(route)
 }
 
 /// Serialize config.json / models.json read-modify-write across concurrent processes.
@@ -866,14 +908,15 @@ pub fn apply_run_overrides(config: &mut Map<String, Value>, overrides: Map<Strin
     config.extend(overrides);
 }
 
-/// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides.
-pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Map<String, Value> {
+/// The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides. An
+/// error says which setting cannot be used.
+pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let settings = load_settings();
     let mut gw = settings.get("gateway").and_then(Value::as_object).filter(|g| truthy(g.get("api_base"))).cloned();
     if truthy(overrides.get("provider")) {
         gw = None;
     }
-    let route = gw.as_ref().map(|g| {
+    let route = gw.as_ref().map(|g| -> Result<Map<String, Value>, String> {
         let model = overrides
             .get("model")
             .or_else(|| settings.get("model"))
@@ -883,9 +926,10 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
             .to_string();
         let mut r = Map::new();
         r.insert("model".into(), json!(model));
-        r.extend(gateway_route(&model, g));
-        r
+        r.extend(gateway_route(&model, g)?);
+        Ok(r)
     });
+    let route = route.transpose()?;
     let pick = |m: Option<&Map<String, Value>>, k: &str| {
         m.and_then(|m| m.get(k)).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     };
@@ -943,7 +987,7 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: &Map<String, Value>)
     let name = pick(Some(&config), "provider").unwrap_or_else(|| RESPONSES.to_string());
     let env = providers::key_env(&config, &name);
     config.insert("api_key_env".into(), json!(env));
-    config
+    Ok(config)
 }
 
 /// A new session directory. *cwd* None: a workspace of its own under Freehand's home.
@@ -953,7 +997,9 @@ pub fn create(
     overrides: &Map<String, Value>,
     project: bool,
 ) -> std::io::Result<PathBuf> {
-    create_with(cwd, interactive, project, |cwd| new_config(cwd, interactive, overrides))
+    // Before the folder is made, so that settings that cannot be used leave nothing behind.
+    let config = new_config(cwd.unwrap_or(Path::new("")), interactive, overrides).map_err(std::io::Error::other)?;
+    create_with(cwd, interactive, project, |_| config)
 }
 
 /// `create` with the config that *config* gives for the session's folder, for example the one a window has shown.
@@ -1943,21 +1989,119 @@ pub mod tests {
         assert!(service_settings("openai", &[], None).unwrap().is_empty());
     }
 
+    fn api(model: &str, gw: Value) -> String {
+        gateway_route(model, gw.as_object().unwrap()).unwrap()["provider"].as_str().unwrap().to_string()
+    }
+
     #[test]
     fn gateway_routes_by_model_name() {
         let gw: Map<String, Value> =
             serde_json::from_value(json!({"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "K"})).unwrap();
-        assert_eq!(gateway_route("gw-claude-opus-5-5", &gw)["api_base"], "http://127.0.0.1:4000");
-        assert_eq!(gateway_route("gw-claude-opus-5-5", &gw)["provider"], ANTHROPIC);
-        assert_eq!(gateway_route("gemini-4-neon", &gw)["provider"], CHAT);
-        assert_eq!(gateway_route("gpt-6", &gw)["provider"], RESPONSES);
+        assert_eq!(gateway_route("gw-claude-opus-5-5", &gw).unwrap()["api_base"], "http://127.0.0.1:4000");
+        for (model, provider) in [
+            ("gw-claude-opus-5-5", ANTHROPIC),
+            ("gw-Claude-Opus-5-5", ANTHROPIC),
+            ("gemini-4-neon", CHAT),
+            ("gpt-6", RESPONSES),
+        ] {
+            assert_eq!(api(model, json!({})), provider, "{model}");
+        }
+    }
+
+    #[test]
+    fn a_gateway_serves_the_common_chat_families_through_chat_completions() {
+        // Upstream 2ad3d37
+        for model in [
+            "gw-prod-kimi-k3.1-pro",
+            "vendor/DeepSeek-R1",
+            "gw-Qwen3-Coder",
+            "team/GLM-5",
+            "gw-MiniMax-M4",
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "llama3.2:latest",
+            "google/gemma-3-27b-it",
+            "mistralai/Codestral-2501",
+            "gw-devstral-2512",
+            "mixtral-8x7b",
+            "moonshot-v1-8k",
+            "qwq-32b",
+            "microsoft/Phi-4",
+            "openai/gpt-oss-20b",
+            "x-ai/grok-4.7",
+        ] {
+            assert_eq!(api(model, json!({})), CHAT, "{model}");
+            assert_eq!(api(model, json!({"model_providers": {model: RESPONSES}})), RESPONSES, "{model}");
+        }
+        for model in [
+            "gw-gpt-6.3-astra",
+            "openai/o3",
+            "notqwen3",
+            "gw-llamatic",
+            "ophi-4",
+            "deepseek-team/gpt-6",
+            "private@team-minimax",
+            "gw-unlisted",
+        ] {
+            assert_eq!(api(model, json!({})), RESPONSES, "{model}");
+        }
+    }
+
+    #[test]
+    fn a_gateways_rules_prefer_the_exact_id_then_the_longest_prefix_then_the_defaults() {
+        let mut gw = json!({"api_base": "https://gateway.example/v1/", "anthropic_api_base": "https://messages.example",
+            "model_providers": {"gw-*": CHAT, "gw-private-*": ANTHROPIC, "gw-private-kimi-k3": RESPONSES}});
+        for (model, provider) in [
+            ("gw-claude-custom", CHAT),
+            ("gw-private-a", ANTHROPIC),
+            ("gw-private-kimi-k3", RESPONSES),
+            ("GW-private-a", RESPONSES),
+            ("unlisted", RESPONSES),
+        ] {
+            let route = gateway_route(model, gw.as_object().unwrap()).unwrap();
+            assert_eq!(route["provider"], provider, "{model}");
+            let base = if provider == ANTHROPIC { "https://messages.example" } else { "https://gateway.example/v1" };
+            assert_eq!(route["api_base"], base, "{model}");
+            assert_eq!(
+                route.keys().collect::<Vec<_>>(),
+                ["provider", "api_base", "api_key_env", "auth", "accounts"],
+                "the order of the Python code"
+            );
+        }
+        gw["model_providers"]["*"] = json!(CHAT);
+        assert_eq!(api("unlisted", gw.clone()), CHAT);
+        assert_eq!(api("gw-private-a", gw), ANTHROPIC);
+    }
+
+    #[test]
+    fn a_gateway_with_wrong_rules_makes_no_session() {
+        for rules in [
+            json!([]),
+            json!(null),
+            json!({"": CHAT}),
+            json!({" a": CHAT}),
+            json!({"a*b": ANTHROPIC}),
+            json!({"a**": ANTHROPIC}),
+            json!({"x": "copilot"}),
+            json!({"x": {}}),
+        ] {
+            let gw = json!({"api_base": "https://gateway.example/v1", "model_providers": rules});
+            let e = gateway_route("x", gw.as_object().unwrap()).unwrap_err();
+            assert!(e.starts_with("gateway.model_providers must map"), "{e}");
+            with_home(|home| {
+                save_setting("gateway", gw.clone()).unwrap();
+                assert_eq!(create(Some(home), false, &Map::new(), true).unwrap_err().to_string(), e);
+                assert!(!sessions_dir().exists(), "nothing is left of it");
+                let own = json!({"provider": RESPONSES});
+                assert!(new_config(home, false, own.as_object().unwrap()).is_ok(), "without the gateway");
+            });
+        }
     }
 
     #[test]
     fn the_send_reasoning_setting_reaches_new_sessions() {
         with_home(|_| {
             save_setting("send_reasoning", json!(true)).unwrap();
-            assert_eq!(new_config(Path::new("/tmp/project"), true, &Map::new())["send_reasoning"], true);
+            assert_eq!(new_config(Path::new("/tmp/project"), true, &Map::new()).unwrap()["send_reasoning"], true);
         });
     }
 
@@ -1968,7 +2112,7 @@ pub mod tests {
             let options = json!({"small": {"image_max_bytes": 500_000}, "large": {"context_window": 200000}});
             save_setting("model_options", options).unwrap();
             let o: Map<String, Value> = serde_json::from_value(json!({"model": "small"})).unwrap();
-            let c = new_config(Path::new("/tmp/project"), true, &o);
+            let c = new_config(Path::new("/tmp/project"), true, &o).unwrap();
             assert_eq!(c["image_max_bytes"], 500_000);
             let keys: Vec<&str> = c["model_defaults"].as_object().unwrap().keys().map(String::as_str).collect();
             let order = ["reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes"];
@@ -1982,7 +2126,7 @@ pub mod tests {
     fn new_config_for_an_interactive_session() {
         with_home(|_| {
             let cwd = Path::new("/tmp/project");
-            let c = new_config(cwd, true, &Map::new());
+            let c = new_config(cwd, true, &Map::new()).unwrap();
             assert_eq!(c["provider"], RESPONSES);
             assert_eq!(c["model"], DEFAULT_MODEL);
             assert_eq!(c["max_turns"], Value::Null);
@@ -1990,13 +2134,13 @@ pub mod tests {
             assert_eq!(c["context_window"], 500000);
             assert_eq!(c["connection_id"], "current");
             let o: Map<String, Value> = serde_json::from_value(json!({"provider": "anthropic"})).unwrap();
-            let c = new_config(cwd, false, &o);
+            let c = new_config(cwd, false, &o).unwrap();
             assert_eq!(c["model"], "claude-opus-5-5");
             assert_eq!(c["api_key_env"], "ANTHROPIC_API_KEY");
             assert!(!c.contains_key("max_turns"));
             for provider in [RESPONSES, ANTHROPIC] {
                 let o = json!({"provider": provider, "api_base": "https://gateway.example/v1"});
-                assert_eq!(new_config(cwd, false, o.as_object().unwrap())["api_key_env"], Value::Null);
+                assert_eq!(new_config(cwd, false, o.as_object().unwrap()).unwrap()["api_key_env"], Value::Null);
             }
         });
     }

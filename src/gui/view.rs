@@ -635,6 +635,10 @@ pub fn composer(ui: &mut Ui, chat: &Chat, draft: &mut String, models: &ModelList
     let p = theme::pal(ui);
     let busy = chat.busy();
     questions::cards(ui, chat, actions);
+    if let Some(problem) = chat.settings_problem() {
+        notice(ui, problem, "", &p); // config.json is mended in an editor
+        ui.add_space(8.0);
+    }
     if let Some(problem) = chat.credentials_problem() {
         if notice(ui, problem.lines().next().unwrap_or(""), "Sign in…", &p) {
             actions.push(Action::OpenSettings);

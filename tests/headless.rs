@@ -185,6 +185,10 @@ fn a_task_that_cannot_start_still_has_one_result_with_its_reason() {
     assert_eq!(startup_error(&m.run(&["--resume", "example", "-p", "hi", "--json"])), "session_not_unique");
     assert_eq!(m.sessions().len(), 2, "an ambiguous id starts no new session");
 
+    let rules = json!({"gateway": {"api_base": "https://gateway.example/v1", "model_providers": {"x": "copilot"}}});
+    std::fs::write(m.home.join(".freehand/config.json"), rules.to_string()).unwrap();
+    assert_eq!(startup_error(&m.run(&["-p", "hi", "--json"])), "invalid_settings");
+    assert_eq!(m.sessions().len(), 2, "wrong gateway rules start no session");
     std::fs::write(m.home.join(".freehand/config.json"), "{broken").unwrap();
     assert_eq!(startup_error(&m.run(&["-p", "hi", "--json"])), "invalid_settings");
     let plain = m.run(&["-p", "hi"]);

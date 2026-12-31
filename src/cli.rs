@@ -294,10 +294,13 @@ pub fn main(argv: Vec<String>) -> i32 {
             https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).";
         return startup_error(problem, "invalid_request", json_run);
     }
-    if args.effort.as_deref() == Some("persistent") && !args.cont && args.resume.is_none() {
-        let probe = session::new_config(&cwd, false, &overrides);
+    if !args.cont && args.resume.is_none() {
+        let probe = match session::new_config(&cwd, false, &overrides) {
+            Ok(probe) => probe,
+            Err(e) => return startup_error(&e, "invalid_settings", json_run),
+        };
         let offered = session::model_efforts(&probe);
-        if !offered.contains(&"persistent") {
+        if args.effort.as_deref() == Some("persistent") && !offered.contains(&"persistent") {
             let model = probe.get("model").and_then(Value::as_str).unwrap_or("");
             let problem = format!("{model} takes the reasoning effort {}.", offered.join(", "));
             return startup_error(&problem, "invalid_request", json_run);

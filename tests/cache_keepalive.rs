@@ -280,7 +280,7 @@ fn a_person_can_turn_keepalives_off_for_new_sessions() {
     let home = setup();
     let settings = json!({"provider": "anthropic", "cache_keepalive_s": 0, "cache_keepalive_max": 3});
     std::fs::write(home.join("config.json"), settings.to_string()).unwrap();
-    let config = freehand::session::new_config(home, true, &serde_json::Map::new());
+    let config = freehand::session::new_config(home, true, &serde_json::Map::new()).unwrap();
     std::fs::remove_file(home.join("config.json")).unwrap();
     assert_eq!((&config["cache_keepalive_s"], &config["cache_keepalive_max"]), (&json!(0), &json!(3)));
 }
