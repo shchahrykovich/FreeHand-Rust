@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `3650ace04a9d71e786bea5e60e77171f7be65fb5` (2026-12-29, version 0.2.2) |
+| Ported from commit | `c40513b32c72732ad2eed269481d1fde56ca4344` (2026-12-30, version 0.2.2) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline 3650ace..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff 3650ace Upstream -- src/freehand/runtime`
+2. `git log --oneline c40513b..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff c40513b Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -90,6 +90,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | --- | --- |
 | The agent loop: one `bash` tool, status line, harness notes, `transcript.json` edits (a rejected one is undone, and what was added after it stays), each call and each result saved as it comes, repair of unanswered calls, cancel | ported |
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
+| A gateway (setting `gateway`): the model's name or a rule in `gateway.model_providers` picks the API, for a new session and for a change of model; a session keeps the gateway it was started with. Wrong rules stop a new session with a message | ported |
 | Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Local images in the transcript (a path or a `file:` URL): copied once to the session's `image-blobs/`, the same bytes in every later request | ported |
 | Anthropic prompt-cache refreshes while a command runs (`cache_keepalive_s`, `cache_keepalive_max`) | ported |
@@ -113,11 +114,12 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | Python feature | Python file | Note |
 | --- | --- | --- |
 | Questions from the model in the terminal (a card that takes clicks, F2 or the key in the setting `keys`), and the answers shown there as an exchange | `tui.py`, `ui.py` | the terminal takes no input while the model works, so there, as in a headless run, the model does not get the tool `request_user_input` |
+| A queued message that waits for a turn of its own, with its own model and effort, and the list of queued messages over the message box that shows the next one and folds the rest | `control.py`, `server.py`, `web/app.js` | in `freehand app` a message sent while the model works goes to the model at its next step; the waiting ones stand at the end of the conversation |
 | Taking back a message or an answer that the model has not read yet (an answer opens its question again) | `control.py`, `questions.py` (`reopen`), `web/app.js`, `ui.py` | a queued message stays queued; those a failed or stopped turn never took go back to the message box |
 | Additional folders for the `@` file completion (`/add-dir`, `/remove-dir`, setting `additional_directories`) | `session.py`, `inputs.py`, `ui.py`, `server.py` | there is no `@` completion; the setting is kept in `config.json` |
 | The rest of the full-screen TUI: the activity line while the model works, the context bar and its animation, the `@` file menu, Esc to stop, search, rewind, copying a mouse selection, opening a link with a click, the colours of a true-colour terminal | `tui.py`, `meter.py`, `inputs.py`, `style.py`, `terminal_theme.py` | `src/tui.rs` draws only the input and its footer, and only between turns |
 | `@file` completion, image paths in a typed message and an image pasted from the clipboard, and the resizing of a large attached image to fit `image_max_bytes` | `inputs.py`, `attachments.py` | images still work when the model adds them to its transcript; the `image_max_bytes` setting, per connection and per model, is ported |
-| A preview of a Markdown block in a reply, the menu of a file link (show in the folder, copy its path) and the button that copies the address of a web link | `web/md.js`, `web/app.js`, `server.py` | `freehand app` shows the block as source |
+| A preview of a Markdown block in a reply, opening a link to a local file (also one relative to the session's folder) and its menu (show in the folder, copy its path) and the button that copies the address of a web link | `web/md.js`, `web/app.js`, `server.py` | `freehand app` shows the block as source |
 | The JSON schema of `config.json` and the button that opens the file | `docs/config.schema.json`, `server.py` | a `$schema` key in the file is kept |
 | Math (TeX between `$…$` and `$$…$$`) in Markdown | `web/md.js`, `web/app.css` | `freehand app` shows the formula's source as text |
 | Browser interface, workbench, terminals, and in `freehand app`: Activity, attachments, the drawer (diffs, context), full-text search, the display note for images | `server.py`, `session_search.py`, `control.py`, `web/`, `daemon.py`, `workbench*.py`, `terminals.py`, `gitflow.py`, `desktop/` | the window does not show images, so a window session gets no `DISPLAY_NOTE` |
@@ -125,7 +127,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | A model of another saved connection: the connection menu, the search across connections, favorites and the source beside each model in the model menu of `freehand app`; the lists per connection of `/model` in the terminal; moving a running conversation to another connection. Also a choice made while the model works (shown as "High → Low (next turn)") | `connections.py` (`session_route`, `move_session`), `web/app.js`, `server.py`, `control.py`, `ui.py`, `tui.py` | the menu opens only between turns; both lists hold the models of the conversation's own connection; as in Python, a click on a model keeps the menu open for the effort |
 | "Mark as unread" in a conversation's menu, and the running and unread counts on Activity | `web/app.js`, `web/index.html` | `freehand app` marks a conversation that finished out of sight with a dot |
 | `freehand web`, `acp`, `mcp` (with its browser sign-in, `mcp login`), `stats`, `doctor`, `gc`, `update`, `check` | `cli.py`, `acp*.py`, `mcp.py`, `mcp_oauth.py`, `stats.py` | |
-| The daily check for a newer release and its notice in the terminal (setting `update_check`, `FREEHAND_NO_UPDATE_CHECK`), automatic updates (setting `auto_update`) and `freehand update --rollback` | `updates.py`, `managed.py`, `pip_updates.py`, `tool_updates.py`, `ui.py` | they are for the Python package; the port is updated with Homebrew |
+| The daily check for a newer release and its notice in the terminal (setting `update_check`, `FREEHAND_NO_UPDATE_CHECK`), automatic updates (setting `auto_update`), `freehand update --rollback`, and the desktop app's own checks, button and restart for an update | `updates.py`, `managed.py`, `pip_updates.py`, `tool_updates.py`, `ui.py`, `desktop/` | they are for the Python package; the port is updated with Homebrew |
 | Snapshots and `/undo`, their size limits and expiry | `snapshots.py` | a headless turn is recorded in `messages.json` with `"commit": null`; deleting a session still respects the `checkpoint.lock` of a Python Freehand that is saving one |
 | Native Windows (Git Bash, job objects, a console of its own, the desktop build) | `runtime/osutil.py`, `winpty.py`, `gitpaths.py`, `install.ps1`, `desktop/` | the port needs a Unix system |
 | Lifecycle hooks | `hooks.py` | |
