@@ -19,8 +19,9 @@ pub const OUTPUT_LINES: usize = 400;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
-    /// A message from the person. `queued`: sent while the model worked. `shared`: output of a command they ran.
-    User { text: String, queued: bool, shared: bool },
+    /// A message from the person. `queued`: sent while the model worked. `shared`: output of a command they ran. `at`:
+    /// when it was sent, in seconds since the epoch, where that is known.
+    User { text: String, queued: bool, shared: bool, at: Option<f64> },
     /// What the model did between two messages.
     Work(Work),
     /// Text from the model: its reply, or what it said between commands.
@@ -191,7 +192,12 @@ impl Conversation {
         if !has_user {
             if let Ok(task) = std::fs::read_to_string(dir.join("task.md")) {
                 if !task.trim().is_empty() {
-                    c.entries.push(Entry::User { text: session::user_text(&task), queued: false, shared: false });
+                    c.entries.push(Entry::User {
+                        text: session::user_text(&task),
+                        queued: false,
+                        shared: false,
+                        at: None,
+                    });
                 }
             }
         }
@@ -203,7 +209,8 @@ impl Conversation {
                     c.end_work(ts);
                     let shared = truthy(ev.get("context_only"));
                     let text = if shared { s(&ev, "text").to_string() } else { session::user_text(s(&ev, "text")) };
-                    c.entries.push(Entry::User { text, queued: truthy(ev.get("queued")), shared });
+                    let at = ev.get("ts").and_then(Value::as_f64);
+                    c.entries.push(Entry::User { text, queued: truthy(ev.get("queued")), shared, at });
                     turn_start = Some(ts);
                 }
                 "reasoning" => {
@@ -343,8 +350,9 @@ impl Conversation {
 
     /// The person sent a message; the turn starts.
     pub fn sent(&mut self, text: &str, queued: bool) {
-        self.end_work(crate::util::now());
-        self.entries.push(Entry::User { text: text.to_string(), queued, shared: false });
+        let now = crate::util::now();
+        self.end_work(now);
+        self.entries.push(Entry::User { text: text.to_string(), queued, shared: false, at: Some(now) });
         self.streamed = false;
         self.phase = Phase::Thinking;
     }
@@ -360,8 +368,9 @@ impl Conversation {
 
     /// The person ran a command and shared its output.
     pub fn shared(&mut self, text: &str) {
-        self.end_work(crate::util::now());
-        self.entries.push(Entry::User { text: text.to_string(), queued: false, shared: true });
+        let now = crate::util::now();
+        self.end_work(now);
+        self.entries.push(Entry::User { text: text.to_string(), queued: false, shared: true, at: Some(now) });
     }
 
     /// One event of the running turn, as the agent's observer reports it.
@@ -450,7 +459,8 @@ impl Conversation {
             "delivered" => {
                 self.end_work(now);
                 self.phase = Phase::Thinking;
-                self.entries.push(Entry::User { text: s(data, "text").to_string(), queued: true, shared: false });
+                let text = s(data, "text").to_string();
+                self.entries.push(Entry::User { text, queued: true, shared: false, at: Some(now) });
             }
             _ => {}
         }
@@ -532,7 +542,8 @@ mod tests {
         c.finished("replied", "Added it.", 112.0);
 
         assert_eq!(c.entries.len(), 3);
-        assert_eq!(c.entries[0], Entry::User { text: "add a function".into(), queued: false, shared: false });
+        let Entry::User { text, queued: false, shared: false, at: Some(_) } = &c.entries[0] else { panic!() };
+        assert_eq!(text, "add a function");
         let Entry::Work(w) = &c.entries[1] else { panic!("{:?}", c.entries[1]) };
         assert_eq!(w.steps[0], Step::Thought { title: "Look".into(), body: "at the code".into() });
         assert_eq!(
@@ -606,7 +617,7 @@ mod tests {
         c.finished("error", "the key was rejected", 3.0);
         let Entry::Work(w) = &c.entries[1] else { panic!() };
         assert_eq!(w.steps[0], Step::Event { text: "HTTP 500; retrying in 2s".into(), warn: true });
-        assert_eq!(c.entries[2], Entry::User { text: "also this".into(), queued: true, shared: false });
+        assert_eq!(c.entries[2], Entry::User { text: "also this".into(), queued: true, shared: false, at: Some(2.0) });
         assert_eq!(c.entries[3], Entry::Note { text: "the key was rejected".into(), error: true });
     }
 
@@ -634,14 +645,20 @@ mod tests {
         let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         std::fs::write(d.join("log/journal.jsonl"), text.join("\n") + "\n").unwrap();
         let c = Conversation::load(d);
-        assert_eq!(c.entries[0], Entry::User { text: "list files".into(), queued: false, shared: false });
+        assert_eq!(
+            c.entries[0],
+            Entry::User { text: "list files".into(), queued: false, shared: false, at: Some(10.0) }
+        );
         let Entry::Work(w) = &c.entries[1] else { panic!("{:?}", c.entries) };
         assert_eq!((w.started, w.ended), (10.0, Some(20.0)));
         assert_eq!(w.steps[0], Step::Thought { title: "Plan".into(), body: "list them".into() });
         assert!(matches!(&w.steps[1], Step::Command { output, status: Some(st), .. }
             if output == "a.py" && st == "exit 0, 0.0s"));
         assert_eq!(c.entries[2], Entry::Reply("One file.".into()));
-        assert_eq!(c.entries[3], Entry::User { text: "$ make\nok".into(), queued: false, shared: true });
+        assert_eq!(
+            c.entries[3],
+            Entry::User { text: "$ make\nok".into(), queued: false, shared: true, at: Some(30.0) }
+        );
         assert_eq!(c.entries[5], Entry::Note { text: "HTTP 401".into(), error: true });
     }
 
@@ -659,9 +676,9 @@ mod tests {
         ];
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(dir.path().join("log/journal.jsonl"), text).unwrap();
-        let user = |text: &str| Entry::User { text: text.into(), queued: false, shared: false };
+        let user = |text: &str, at: f64| Entry::User { text: text.into(), queued: false, shared: false, at: Some(at) };
         let entries = Conversation::load(dir.path()).entries;
-        assert_eq!(entries, [user("first"), Entry::Reply("one".into()), user("second")]);
+        assert_eq!(entries, [user("first", 1.0), Entry::Reply("one".into()), user("second", 6.0)]);
     }
 
     #[test]
@@ -669,6 +686,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("task.md"), "fix the bug\n").unwrap();
         let c = Conversation::load(dir.path());
-        assert_eq!(c.entries, vec![Entry::User { text: "fix the bug".into(), queued: false, shared: false }]);
+        assert_eq!(c.entries, vec![Entry::User { text: "fix the bug".into(), queued: false, shared: false, at: None }]);
     }
 }

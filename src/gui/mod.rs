@@ -1397,7 +1397,7 @@ struct RowState {
     questions: usize,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum NavLook {
     Primary,
     Plain,
@@ -1459,7 +1459,7 @@ fn nav_row(ui: &mut Ui, icon: &str, text: &str, kbd: &str, look: NavLook, p: &Pa
         egui::Align2::RIGHT_CENTER,
         kbd,
         theme::mono(theme::XS),
-        p.faint,
+        if primary { p.muted } else { p.faint }, // readable on the tint
     );
     r
 }
@@ -2327,5 +2327,25 @@ mod tests {
     fn the_chatgpt_row_offers_sign_out_when_signed_in_and_sign_in_when_not() {
         assert_eq!(chatgpt_action(true), ("Sign out", &["logout"][..], "Sign-out"));
         assert_eq!(chatgpt_action(false), ("Sign in", &["login"][..], "ChatGPT sign-in"));
+    }
+
+    #[test]
+    fn the_key_of_new_conversation_can_be_read_on_its_tint() {
+        // Upstream 3acf5d1
+        let p = theme::palette(true);
+        let key = |look: NavLook| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                nav_row(ui, "plus", "Row", "⌘N", look, &p);
+            });
+            out.textures_delta.clear();
+            let color = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "⌘N" => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            });
+            color.expect("the key")
+        };
+        assert_eq!(key(NavLook::Primary), p.muted);
+        assert_eq!(key(NavLook::Plain), p.faint);
     }
 }

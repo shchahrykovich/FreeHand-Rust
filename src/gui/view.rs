@@ -117,7 +117,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
             let mut ended: Option<f64> = None;
             for (i, entry) in entries.iter().enumerate() {
                 ui.push_id(i, |ui| match entry {
-                    Entry::User { text, queued, shared } => {
+                    Entry::User { text, queued, shared, at } => {
                         ui.add_space(if i == 0 { 0.0 } else { 18.0 });
                         let tag = if *queued {
                             Some("Sent while the model worked")
@@ -126,7 +126,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                         } else {
                             None
                         };
-                        user(ui, text, tag, *shared, &p);
+                        user(ui, text, tag, *shared, *at, &p);
                         ui.add_space(18.0);
                     }
                     Entry::Work(w) => {
@@ -159,7 +159,7 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
             }
             for q in &chat.queued {
                 ui.add_space(18.0);
-                user(ui, q, Some("Waiting for the model's next step"), false, &p);
+                user(ui, q, Some("Waiting for the model's next step"), false, None, &p);
             }
             if !busy && !chat.status.is_empty() {
                 ui.add_space(10.0);
@@ -251,8 +251,9 @@ fn working(ui: &mut Ui, text: &str, p: &Palette) {
 }
 
 /// A person's message (`.you`): a bubble on the right, as wide as its words up to 80% of the column (92% in a narrow
-/// window), so that it is never mistaken for the composer. A queued message has a dashed outline.
-fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
+/// window), so that it is never mistaken for the composer. A queued message has a dashed outline. Under the pointer it
+/// shows when it was sent.
+fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, at: Option<f64>, p: &Palette) {
     const PAD: egui::Vec2 = egui::vec2(15.0, 9.0); // the CSS padding and its 1px border
     let right = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui)| {
         ui.horizontal_top(|ui| {
@@ -305,6 +306,13 @@ fn user(ui: &mut Ui, text: &str, tag: Option<&str>, mono: bool, p: &Palette) {
                 f32::from(theme::RADIUS_XL) - 0.5,
                 p.ink.gamma_multiply(0.24),
             );
+        }
+        // Drawn in the gap under the bubble, which counts as part of it: the pointer can go to the time.
+        let rect = bubble.response.rect;
+        let around = rect.with_max_y(rect.bottom() + 18.0);
+        if let Some(at) = at.filter(|_| ui.rect_contains_pointer(around)) {
+            let place = rect.right_bottom() + egui::vec2(-5.0, 2.0);
+            ui.painter().text(place, egui::Align2::RIGHT_TOP, clock(at), theme::font(theme::S), p.faint);
         }
     });
 }
@@ -1023,6 +1031,43 @@ mod tests {
     }
 
     #[test]
+    fn a_message_shows_when_it_was_sent_under_the_pointer() {
+        // Upstream 215fb11
+        let p = theme::palette(true);
+        let sent = 1_767_000_000.0;
+        let shown = |pointer: egui::Pos2, at: Option<f64>| {
+            let ctx = egui::Context::default();
+            let mut texts = vec![];
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 600.0))),
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    user(ui, "hello", None, false, at, &p);
+                    ui.add_space(18.0);
+                });
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            }
+            let texts = texts.iter().filter_map(|s| match s {
+                egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.visual_bounding_rect())),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let bubble = shown(egui::pos2(5.0, 500.0), Some(sent));
+        assert_eq!(bubble.len(), 1, "nothing without the pointer: {bubble:?}");
+        let on = bubble[0].1.center();
+        let hovered = shown(on, Some(sent));
+        assert_eq!(hovered[1].0, clock(sent));
+        assert!(hovered[1].1.top() > hovered[0].1.bottom() && hovered[1].1.right() <= 760.0, "{hovered:?}");
+        assert_eq!(shown(hovered[1].1.center(), Some(sent)).len(), 2, "the pointer can go to the time");
+        assert_eq!(shown(on, None).len(), 1, "a time that is not known is not shown");
+    }
+
+    #[test]
     fn a_notice_is_tinted_and_in_the_middle_as_wide_as_its_words() {
         let p = theme::palette(true);
         let fill = p.bg.lerp_to_gamma(p.amber, 0.13);
@@ -1073,7 +1118,7 @@ mod tests {
         let p = theme::palette(true);
         let fill = p.bg.lerp_to_gamma(p.ink, 0.07);
         let bubble = |width: f32, text: &str| {
-            let shapes = painted(width, |ui| user(ui, text, None, false, &p));
+            let shapes = painted(width, |ui| user(ui, text, None, false, None, &p));
             filled(&shapes, fill)
         };
         let short = bubble(760.0, "Hello");
@@ -1090,7 +1135,7 @@ mod tests {
     fn a_late_answer_shows_the_questions_over_the_answers() {
         let p = theme::palette(true);
         let shapes =
-            painted(760.0, |ui| user(ui, "Reply to 0123456789ab:\nFormat?\nCSV\nName?\na.csv", None, false, &p));
+            painted(760.0, |ui| user(ui, "Reply to 0123456789ab:\nFormat?\nCSV\nName?\na.csv", None, false, None, &p));
         let shown = shapes.iter().find_map(|s| match s {
             egui::Shape::Text(t) => Some(t.galley.clone()),
             _ => None,
@@ -1105,7 +1150,7 @@ mod tests {
     fn a_queued_message_has_a_dashed_outline() {
         let p = theme::palette(true);
         let dashes = |tag: Option<&str>| {
-            let shapes = painted(760.0, |ui| user(ui, "Hello", tag, false, &p));
+            let shapes = painted(760.0, |ui| user(ui, "Hello", tag, false, None, &p));
             shapes.iter().filter(|s| matches!(s, egui::Shape::LineSegment { .. })).count()
         };
         assert_eq!(dashes(None), 0);

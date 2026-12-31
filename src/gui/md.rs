@@ -566,23 +566,34 @@ fn code(ui: &mut Ui, lang: &str, text: &str, p: &Palette) {
         .inner_margin(Margin { left: 14, right: 12, top: 6, bottom: 12 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(lang).font(theme::font(theme::S)).color(p.faint));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let copy = ui.add(icons::image("copy", 14.0, p.faint).sense(Sense::click()));
-                    if copy.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if copy.on_hover_text("Copy").clicked() {
-                        ui.ctx().copy_text(text.to_string());
-                    }
-                });
-            });
+            let height = ui.spacing().interact_size.y;
+            let (place, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
             ui.add_space(4.0);
             egui::ScrollArea::horizontal().id_salt(("code", text.len(), lang)).show(ui, |ui| {
                 let mut job = highlight(text, p, theme::M);
                 job.wrap.max_width = f32::INFINITY;
                 ui.add(egui::Label::new(job).selectable(true).extend());
+            });
+            // Copy stays in reach while a long block scrolls by: the bar, drawn over the code, stops at the top of the
+            // view and leaves with the end of its block.
+            let lowest = (ui.min_rect().bottom() - height).max(place.top());
+            let top = ui.clip_rect().top().clamp(place.top(), lowest);
+            let bar = place.translate(egui::vec2(0.0, top - place.top()));
+            if top > place.top() {
+                let back = egui::Rect::from_min_max(bar.min - egui::vec2(13.0, 0.0), bar.max + egui::vec2(11.0, 2.0));
+                ui.painter().rect_filled(back, 0.0, p.codebg);
+            }
+            let layout = egui::Layout::left_to_right(Align::Center);
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(layout));
+            ui.label(egui::RichText::new(lang).font(theme::font(theme::S)).color(p.faint));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let copy = ui.add(icons::image("copy", 14.0, p.faint).sense(Sense::click()));
+                if copy.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if copy.on_hover_text("Copy").clicked() {
+                    ui.ctx().copy_text(text.to_string());
+                }
             });
         });
 }
@@ -750,5 +761,76 @@ mod tests {
         let job = job(spans, look, &p, 600.0);
         let boxes = job.sections.iter().filter(|s| s.format.background != egui::Color32::TRANSPARENT).count();
         assert_eq!(boxes, 1, "{:?}", job.sections);
+    }
+
+    /// Where the language and the first line of a long code block stand, scrolled by *offset* in a view of 300 points.
+    fn code_at(offset: f32) -> (egui::Rect, egui::Rect) {
+        let text = vec!["let x = 1;"; 100].join("\n");
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let area = egui::ScrollArea::vertical().vertical_scroll_offset(offset);
+            area.show(ui, |ui| {
+                code(ui, "rust", &text, &theme::palette(true));
+                ui.add_space(600.0);
+            });
+        });
+        out.textures_delta.clear(); // no renderer takes the font texture here
+        let find = |start: &str| {
+            let place = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(start) => Some(t.visual_bounding_rect()),
+                _ => None,
+            });
+            place.unwrap_or_else(|| panic!("no text {start:?}"))
+        };
+        (find("rust"), find("let"))
+    }
+
+    #[test]
+    fn a_click_on_copy_over_the_scrolled_code_copies_the_block() {
+        let text = vec!["let long_enough_to_reach_under_the_button = 1;"; 100].join("\n");
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 300.0));
+        let mut copied = vec![];
+        // the button stands at the right end of the bar; its icon is not found by a text, so try the places there
+        for x in (260..300).step_by(6) {
+            let at = egui::pos2(x as f32, 9.0);
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for events in [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)]] {
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::ScrollArea::vertical().vertical_scroll_offset(400.0).show(ui, |ui| {
+                        code(ui, "rust", &text, &theme::palette(true));
+                    });
+                });
+                out.textures_delta.clear(); // no renderer takes the font texture here
+                copied.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                }));
+            }
+        }
+        assert!(copied.contains(&text), "{copied:?}");
+    }
+
+    #[test]
+    fn the_copy_bar_of_a_long_code_block_stays_at_the_top_while_it_scrolls_by() {
+        // Upstream c40513b
+        let (bar, first) = code_at(0.0);
+        assert!(bar.top() >= 0.0 && bar.bottom() <= first.top(), "over the code: {bar:?} {first:?}");
+        for offset in [100.0, 900.0] {
+            let (bar, first) = code_at(offset);
+            assert!((-3.0..20.0).contains(&bar.top()), "{offset}: {bar:?}");
+            assert!(first.top() < bar.top(), "the code goes on under it");
+        }
+        let height = code_at(0.0).1.height();
+        let (bar, code) = code_at(height + 5.0);
+        assert!(bar.bottom() <= code.bottom() + 1.0, "it leaves with its block: {bar:?} {code:?}");
     }
 }

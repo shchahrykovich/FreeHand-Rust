@@ -39,7 +39,8 @@ fn nothing() -> freehand::chat::Notify {
     Arc::new(|| {})
 }
 
-/// The conversation without the times of each work block, which differ between the live turn and its journal.
+/// The conversation without the times of its messages and work blocks, which differ between the live turn and its
+/// journal.
 fn untimed(entries: &[Entry]) -> Vec<Entry> {
     entries
         .iter()
@@ -49,6 +50,10 @@ fn untimed(entries: &[Entry]) -> Vec<Entry> {
                 w.started = 0.0;
                 w.ended = Some(0.0);
                 Entry::Work(w)
+            }
+            Entry::User { text, queued, shared, at } => {
+                assert!(at.is_some(), "{text}");
+                Entry::User { text: text.clone(), queued: *queued, shared: *shared, at: None }
             }
             other => other.clone(),
         })
@@ -68,8 +73,8 @@ fn a_message_runs_a_turn_and_the_session_is_created() {
     assert!(dir.join("messages.json").is_file());
     assert_eq!(chat.title, "say hi");
     assert!(chat.status.starts_with("gpt-6.1-sol · low · context 1.0K"), "{}", chat.status);
-    let e = &chat.conv.entries;
-    assert_eq!(e[0], Entry::User { text: "say hi".into(), queued: false, shared: false });
+    let e = &untimed(&chat.conv.entries);
+    assert_eq!(e[0], Entry::User { text: "say hi".into(), queued: false, shared: false, at: None });
     let Entry::Work(w) = &e[1] else { panic!("{e:?}") };
     assert!(matches!(&w.steps[0], Step::Command { command, output, status: Some(st), .. }
         if command == "echo hi" && output == "hi" && st.starts_with("exit 0")));
@@ -82,7 +87,7 @@ fn a_message_runs_a_turn_and_the_session_is_created() {
 
     // the same conversation, read back from the session's files
     let again = Chat::open(&dir).unwrap();
-    assert_eq!(untimed(&again.conv.entries), untimed(e));
+    assert_eq!(untimed(&again.conv.entries), *e);
     assert_eq!(again.title, "say hi");
     assert_eq!(again.model(), "gpt-6.1-sol");
 }
@@ -99,8 +104,8 @@ fn a_message_sent_while_the_model_works_is_delivered_to_it() {
     wait(&mut chat);
 
     assert!(chat.queued.is_empty());
-    let e = &chat.conv.entries;
-    assert!(e.contains(&Entry::User { text: "also this".into(), queued: true, shared: false }), "{e:?}");
+    let e = &untimed(&chat.conv.entries);
+    assert!(e.contains(&Entry::User { text: "also this".into(), queued: true, shared: false, at: None }), "{e:?}");
     assert_eq!(e.last(), Some(&Entry::Reply("Saw both.".into())));
     let reqs = fake.requests.lock().unwrap().clone();
     let second = reqs[1].body["input"].to_string();
@@ -272,12 +277,12 @@ fn a_message_sent_during_the_last_step_starts_the_next_turn() {
     chat.send("and this", nothing()).unwrap();
     wait(&mut chat);
     assert!(chat.returned.is_empty() && chat.queued.is_empty());
-    let e = &chat.conv.entries;
+    let e = &untimed(&chat.conv.entries);
     assert_eq!(
         e[1..],
         [
             Entry::Reply("One.".into()),
-            Entry::User { text: "and this".into(), queued: false, shared: false },
+            Entry::User { text: "and this".into(), queued: false, shared: false, at: None },
             Entry::Reply("Two.".into())
         ]
     );
