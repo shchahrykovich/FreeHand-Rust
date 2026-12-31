@@ -98,11 +98,15 @@ pub fn lookup(name: &str) -> Option<&'static Value> {
     table().iter().find(|(k, _)| *k == name).map(|(_, v)| v)
 }
 
+fn model_slug(model: &str) -> &str {
+    let name = model.split('@').next().unwrap_or("");
+    name.rsplit('/').next().unwrap_or("").split(':').next().unwrap_or("")
+}
+
 /// The model's own name without a gateway or provider prefix, for the built-in tables: gw-gpt-6-astra ->
 /// gpt-6-astra, deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5.
 pub fn base_model(model: &str) -> String {
-    let name = model.split('@').next().unwrap_or("");
-    let slug = name.rsplit('/').next().unwrap_or("").split(':').next().unwrap_or("").to_string();
+    let slug = model_slug(model).to_string();
     let low = slug.to_lowercase();
     if lookup(&low).is_some() {
         return low;
@@ -121,24 +125,30 @@ pub fn base_model(model: &str) -> String {
         .unwrap_or(slug)
 }
 
+/// Prefer the service's exact price, then the longest matching name in the synced catalog.
+pub fn catalog_pricing<'a>(model: &str, models: &'a Map<String, Value>) -> Option<&'a Value> {
+    let priced = |name: &str| models.get(name)?.get("pricing").filter(|p| p.is_object());
+    // A new model may not be in the table yet. Probe suffixes instead of scanning the catalog for each model.
+    let suffixes = std::iter::successors(Some(model_slug(model)), |name| name.split_once('-').map(|(_, rest)| rest));
+    priced(model)
+        .or_else(|| {
+            suffixes
+                .take_while(|name| !name.is_empty())
+                .find_map(|name| priced(name).or_else(|| priced(&name.to_lowercase())))
+        })
+        .or_else(|| priced(&base_model(model))) // family names are recognized even without a separating hyphen
+}
+
 /// Per-token pricing from models.json (populated by `freehand models --sync`), when not in the table.
 pub fn cached_pricing(model: &str) -> Option<Value> {
     let data = crate::util::read_json(&super::auth::home().join("models.json")).ok()?;
-    let models = data.get("models")?.as_object()?;
-    let bm = base_model(model);
-    for key in [model.to_string(), bm.clone(), bm.to_lowercase()] {
-        if let Some(p) = models.get(&key).and_then(|e| e.get("pricing")) {
-            if p.is_object() {
-                return Some(p.clone());
-            }
-        }
-    }
-    None
+    catalog_pricing(model, data.get("models")?.as_object()?).cloned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn base_model_strips_prefixes() {
@@ -155,5 +165,23 @@ mod tests {
         let p = lookup("claude-opus-5-5").unwrap();
         assert_eq!(p["input"].as_f64().unwrap(), 4.0 / 1e6);
         assert_eq!(lookup("claude-haiku-5-5").unwrap()["long_above"], 100_000);
+    }
+
+    #[test]
+    fn a_synced_price_prefers_the_exact_name_then_the_longest_one_after_a_hyphen() {
+        // Upstream 8b7d30c
+        crate::session::tests::with_home(|home| {
+            let entry = |rate: f64| json!({"pricing": {"input": rate}});
+            let models = json!({"next-astra": entry(1.0), "gpt-next-astra": entry(2.0),
+                                "gw-gpt-next-astra": entry(3.0), "bare": {}});
+            std::fs::write(home.join("models.json"), json!({ "models": models }).to_string()).unwrap();
+            let price = |model: &str| cached_pricing(model).map(|p| p["input"].as_f64().unwrap());
+            assert_eq!(price("gw-gpt-next-astra"), Some(3.0));
+            assert_eq!(price("team-prod-gpt-next-astra"), Some(2.0));
+            assert_eq!(price("router/team-GPT-next-astra:fast"), Some(2.0));
+            assert_eq!(price("team-othernext-astra"), None);
+            assert_eq!(price("team-gpt-next-astra-preview"), None);
+            assert_eq!(price("gw-bare"), None);
+        });
     }
 }

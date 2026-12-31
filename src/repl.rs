@@ -531,13 +531,10 @@ fn standard_prices<'a>(models: impl Iterator<Item = &'a str>, cache: &Map<String
         Some(v) if (0.0..1e300).contains(&v) => format!("${}", six_digits(v * 1e6)),
         _ => "—".to_string(),
     };
-    let synced = |name: &str| cache.get("models")?.get(name)?.get("pricing").filter(|p| p.is_object());
+    let synced = |model: &str| pricing::catalog_pricing(model, cache.get("models")?.as_object()?);
     let hint = |model: &str| {
-        let base = pricing::base_model(model);
-        let rate = pricing::lookup(&base)
+        let rate = pricing::lookup(&pricing::base_model(model))
             .or_else(|| synced(model))
-            .or_else(|| synced(&base))
-            .or_else(|| synced(&base.to_lowercase()))
             .filter(|r| r.as_object().is_some_and(|r| !r.is_empty()))?;
         let [inp, read, write, out] = ["input", "cached_input", "cache_write", "output"].map(|key| amount(rate, key));
         Some((model.to_string(), format!("in {inp}  read {read}  write {write}  out {out}")))
@@ -575,14 +572,15 @@ mod tests {
             "odd": {"pricing": {"input": "2", "cached_input": -1.0, "cache_write": true, "output": 1e300}},
             "empty": {"pricing": {}}, "bare": {"context_window": 1000},
             "claude-opus-5-5": {"pricing": {"input": 1.0}}}});
-        let models = ["atlas", "gw/atlas", "odd", "empty", "bare", "unknown", "gw/claude-opus-5-5"];
+        let models = ["atlas", "gw/atlas", "gw-prod-atlas", "odd", "empty", "bare", "unknown", "gw/claude-opus-5-5"];
         let prices = standard_prices(models.into_iter(), cache.as_object().unwrap());
         assert_eq!(prices["atlas"], "in $2  read $0  write —  out $10");
         assert_eq!(prices["gw/atlas"], prices["atlas"]);
+        assert_eq!(prices["gw-prod-atlas"], prices["atlas"]); // upstream 8b7d30c
         assert_eq!(prices["odd"], "in —  read —  write —  out —");
         // the built-in table goes before the synced catalog, as in the cost of a turn
         assert_eq!(prices["gw/claude-opus-5-5"], "in $4  read $0.2  write $5  out $20");
-        assert_eq!(prices.len(), 4);
+        assert_eq!(prices.len(), 5);
         assert!(standard_prices(["atlas"].into_iter(), &Map::new()).is_empty());
     }
 
