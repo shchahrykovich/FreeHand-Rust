@@ -365,6 +365,7 @@ fn failure(body: String) -> CallError {
 /// Responses event names the display understands.
 pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
     let mut msg: Map<String, Value> = Map::new();
+    let mut began = false;
     let mut blocks: Vec<Value> = vec![];
     let mut json_acc: HashMap<usize, String> = HashMap::new();
     let mut kinds: HashMap<usize, String> = HashMap::new();
@@ -380,6 +381,7 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         let index = d.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         match t.as_str() {
             "message_start" => {
+                began = true;
                 msg = d.get("message").and_then(Value::as_object).cloned().unwrap_or_default();
                 blocks = msg.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
             }
@@ -471,6 +473,9 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
             "error" => return Err(failure(data)),
             _ => {}
         }
+    }
+    if !began {
+        return Err(CallError::StreamInterrupted("the stream ended before message_stop (no message)".into()));
     }
     msg.insert("content".into(), Value::Array(blocks));
     Ok(Value::Object(msg))
