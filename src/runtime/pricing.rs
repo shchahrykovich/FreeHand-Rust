@@ -49,6 +49,7 @@ pub fn table() -> &'static Vec<(&'static str, Value)> {
             ("gpt-5.6-terra", entry((2.0, 0.20, 2.50, 12.0), l((4.0, 0.40, 5.0, 18.0)))),
             ("gpt-5.6-luna", entry((0.20, 0.02, 0.25, 1.20), l((0.40, 0.04, 0.50, 1.80)))),
             ("claude-fable-5-2", entry((8.0, 0.20, 10.0, 40.0), None)),
+            ("claude-mythos-5-2", entry((8.0, 0.20, 10.0, 40.0), None)), // the same model and rates as Fable 5.2
             ("claude-fable-5-1", entry((10.0, 0.25, 12.50, 50.0), None)),
             ("claude-fable-5", entry((10.0, 1.0, 12.50, 50.0), None)),
             ("claude-opus-5-5", entry((4.0, 0.20, 5.0, 20.0), None)),
@@ -165,6 +166,17 @@ mod tests {
         let p = lookup("claude-opus-5-5").unwrap();
         assert_eq!(p["input"].as_f64().unwrap(), 4.0 / 1e6);
         assert_eq!(lookup("claude-haiku-5-5").unwrap()["long_above"], 100_000);
+    }
+
+    #[test]
+    fn mythos_5_2_has_the_price_and_context_window_of_fable_5_2() {
+        // Upstream #1401
+        use crate::session::known_context_window;
+        let (mythos, fable) = ("claude-mythos-5-2", "claude-fable-5-2");
+        assert_eq!(lookup(mythos).unwrap()["output"].as_f64().unwrap(), 40.0 / 1e6);
+        assert_eq!(lookup(mythos), lookup(fable));
+        assert_eq!(known_context_window(mythos), Some(1_000_000));
+        assert_eq!(known_context_window(mythos), known_context_window(fable));
     }
 
     #[test]
