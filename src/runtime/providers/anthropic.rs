@@ -9,6 +9,7 @@ use super::{
     data_url, deployment, post, read_failure, with_header_retry, Answer, CachedRequest, Call, CallError, Hooks,
     Provider, Request, Sse, IMAGE_REMOVED,
 };
+use crate::runtime::auth::error_code;
 use crate::runtime::calltrace::mark_cache_points;
 use crate::runtime::http;
 use crate::runtime::imagefiles;
@@ -355,6 +356,11 @@ impl Anthropic {
     }
 }
 
+/// An error after the stream began: the HTTP 200 only says that the request was accepted.
+fn failure(body: String) -> CallError {
+    CallError::stream_failure(error_code(&body), body)
+}
+
 /// Assemble a streamed message from its events, the way the SDK's message stream does, passing the events on in the
 /// Responses event names the display understands.
 pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
@@ -363,6 +369,9 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
     let mut json_acc: HashMap<usize, String> = HashMap::new();
     let mut kinds: HashMap<usize, String> = HashMap::new();
     while let Some((event, data)) = sse.next_event()? {
+        if event.as_deref() == Some("error") {
+            return Err(failure(data)); // also when a gateway reports it in plain text
+        }
         let d: Value = match serde_json::from_str(&data) {
             Ok(d) => d,
             Err(_) => continue,
@@ -459,11 +468,7 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
                 hooks.on_stream("response.completed", &json!({}))?;
                 break;
             }
-            "error" => {
-                let err = d.get("error").cloned().unwrap_or(json!({}));
-                let code = err.get("type").and_then(Value::as_str).map(str::to_string);
-                return Err(CallError::stream_failure(code, data));
-            }
+            "error" => return Err(failure(data)),
             _ => {}
         }
     }
@@ -707,8 +712,7 @@ impl Provider for Anthropic {
             }
             Answer::Json(v) => {
                 if truthy(v.get("error")) {
-                    let code = v["error"].get("type").and_then(Value::as_str).map(str::to_string);
-                    return Err(CallError::stream_failure(code, crate::pyjson::dumps(&v)));
+                    return Err(failure(crate::pyjson::dumps(&v)));
                 }
                 v
             }
