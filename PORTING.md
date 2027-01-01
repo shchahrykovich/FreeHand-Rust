@@ -9,7 +9,7 @@ Python version it follows, how the files map, what is ported, and what is not.
 | --- | --- |
 | Python repository | `https://github.com/microsoft/FreeHand`, git remote `upstream` |
 | Local branch with the Python code | **`Upstream`** (tracks `upstream/main`) |
-| Ported from commit | `c40513b32c72732ad2eed269481d1fde56ca4344` (2026-12-30, version 0.2.2) |
+| Ported from commit | `d99e89f386375084ed0730e6e27992e6f3c260c5` (2026-12-31, version 0.2.2) |
 
 The `main` branch holds only the Rust code. The `Upstream` branch holds only the Python code. Use `Upstream` to
 read the original and to see what changed upstream since this port.
@@ -17,8 +17,8 @@ read the original and to see what changed upstream since this port.
 To find the upstream changes that are not ported yet:
 
 1. `git fetch upstream && git branch -f Upstream upstream/main`
-2. `git log --oneline c40513b..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
-3. `git diff c40513b Upstream -- src/freehand/runtime`
+2. `git log --oneline d99e89f..Upstream -- src/freehand/runtime src/freehand/session.py src/freehand/cli.py src/freehand/ui.py src/freehand/connections.py src/freehand/prompt.md`
+3. `git diff d99e89f Upstream -- src/freehand/runtime`
 4. Port the changes, with tests (see [AGENTS.md](AGENTS.md)).
 5. Put the new commit in the table above, in the same change.
 
@@ -91,7 +91,7 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
 | The agent loop: one `bash` tool, status line, harness notes, `transcript.json` edits (a rejected one is undone, and what was added after it stays), each call and each result saved as it comes, repair of unanswered calls, cancel | ported |
 | Providers: OpenAI Responses, Chat Completions (OpenRouter, DeepSeek, Kimi, Qwen, GLM, …), Anthropic Messages | ported, HTTP + SSE |
 | A gateway (setting `gateway`): the model's name or a rule in `gateway.model_providers` picks the API, for a new session and for a change of model; a session keeps the gateway it was started with. Wrong rules stop a new session with a message | ported |
-| Retries, error messages, usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
+| Retries, error messages (also for a reply that is not in its protocol's format), usage-limit handling, context-full handling, compaction (opt-in, and the last-resort fallback at the edge of the window) | ported |
 | Local images in the transcript (a path or a `file:` URL): copied once to the session's `image-blobs/`, the same bytes in every later request | ported |
 | Anthropic prompt-cache refreshes while a command runs (`cache_keepalive_s`, `cache_keepalive_max`) | ported |
 | Call trace (`$FREEHAND_HOME/trace/<session>/`) and `freehand trace` with `--request` and `--verify` | ported |
