@@ -6,8 +6,8 @@
 //! the same request to /v1/messages and assembles the streamed message the way the SDK does.
 
 use super::{
-    data_url, deployment, post, read_failure, with_header_retry, Answer, CachedRequest, Call, CallError, Hooks,
-    Provider, Request, Sse, IMAGE_REMOVED,
+    count, data_url, deployment, objects_in, post, read_failure, text_in, unreadable, with_header_retry, Answer,
+    CachedRequest, Call, CallError, Hooks, Provider, Request, Sse, ANTHROPIC, IMAGE_REMOVED,
 };
 use crate::runtime::auth::error_code;
 use crate::runtime::calltrace::mark_cache_points;
@@ -91,7 +91,7 @@ impl Anthropic {
 
     /// A message's usage in the Responses API's terms.
     fn usage(data: &Value) -> Value {
-        let int = |k: &str| data["usage"].get(k).and_then(Value::as_i64).unwrap_or(0);
+        let int = |k: &str| count(data.get("usage").and_then(|u| u.get(k)));
         let (read, written) = (int("cache_read_input_tokens"), int("cache_creation_input_tokens"));
         json!({"input_tokens": int("input_tokens") + read + written,
             "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
@@ -365,7 +365,7 @@ fn failure(body: String) -> CallError {
 /// Responses event names the display understands.
 pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallError> {
     let mut msg: Map<String, Value> = Map::new();
-    let mut began = false;
+    let (mut began, mut listed) = (false, false); // message_start came, and its content is a list
     let mut blocks: Vec<Value> = vec![];
     let mut json_acc: HashMap<usize, String> = HashMap::new();
     let mut kinds: HashMap<usize, String> = HashMap::new();
@@ -379,39 +379,60 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
         };
         let t = d.get("type").and_then(Value::as_str).map(str::to_string).or(event).unwrap_or_default();
         let index = d.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let part = t.starts_with("content_block_");
+        if !began && (part || matches!(t.as_str(), "message" | "message_delta" | "message_stop")) {
+            return Err(unreadable(ANTHROPIC, format!("{t} came before message_start")));
+        }
+        if part && (!listed || index > blocks.len() || (index == blocks.len() && t != "content_block_start")) {
+            return Err(unreadable(ANTHROPIC, format!("{t} for a content block that is not there")));
+        }
         match t.as_str() {
             "message_start" => {
                 began = true;
-                msg = d.get("message").and_then(Value::as_object).cloned().unwrap_or_default();
-                blocks = msg.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+                let Some(Value::Object(message)) = d.get("message") else {
+                    return Err(unreadable(ANTHROPIC, "message_start has no message"));
+                };
+                msg = message.clone();
+                // Some gateways leave the token usage out, or send another type: no reason to lose the answer.
+                if !msg.get("usage").is_some_and(Value::is_object) {
+                    msg.insert("usage".into(), json!({}));
+                }
+                listed = msg.get("content").is_some_and(Value::is_array);
+                blocks = objects_in(ANTHROPIC, "content", msg.get("content"))?.to_vec();
             }
             "content_block_start" => {
-                let block = d.get("content_block").cloned().unwrap_or(json!({}));
+                let Some(block) = d.get("content_block").filter(|b| b.is_object()).cloned() else {
+                    return Err(unreadable(ANTHROPIC, "content_block is not an object"));
+                };
                 let kind = ty(&block).to_string();
                 if kind == "thinking" {
                     hooks.on_stream("response.reasoning_summary_part.added", &json!({}))?;
                 }
                 kinds.insert(index, kind);
-                while blocks.len() <= index {
-                    blocks.push(json!({}));
+                if index == blocks.len() {
+                    blocks.push(block);
+                } else {
+                    blocks[index] = block;
                 }
-                blocks[index] = block;
             }
             "content_block_delta" => {
-                let delta = d.get("delta").cloned().unwrap_or(json!({}));
-                let Some(block) = blocks.get_mut(index) else { continue };
+                let Some(delta) = d.get("delta").filter(|d| d.is_object()) else {
+                    return Err(unreadable(ANTHROPIC, "delta is not an object"));
+                };
+                let text = |key: &str| text_in(ANTHROPIC, key, delta.get(key));
+                let block = &mut blocks[index];
                 let append = |b: &mut Value, k: &str, s: &str| {
                     let prev = b.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                     b[k] = json!(prev + s);
                 };
-                match ty(&delta) {
+                match ty(delta) {
                     "text_delta" => {
-                        let s = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                        let s = text("text")?;
                         append(block, "text", s);
                         hooks.on_stream("response.output_text.delta", &json!({"delta": s}))?;
                     }
                     "thinking_delta" => {
-                        let s = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                        let s = text("thinking")?;
                         append(block, "thinking", s);
                         hooks.on_stream("response.reasoning_summary_text.delta", &json!({"delta": s}))?;
                     }
@@ -419,10 +440,7 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
                         block["signature"] = delta.get("signature").cloned().unwrap_or(Value::Null);
                     }
                     "input_json_delta" => {
-                        json_acc
-                            .entry(index)
-                            .or_default()
-                            .push_str(delta.get("partial_json").and_then(Value::as_str).unwrap_or(""));
+                        json_acc.entry(index).or_default().push_str(text("partial_json")?);
                     }
                     "citations_delta" => {
                         let mut list = block.get("citations").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -452,13 +470,17 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
                 )?;
             }
             "message_delta" => {
-                if let Some(Value::Object(delta)) = d.get("delta") {
-                    for (k, v) in delta {
-                        msg.insert(k.clone(), v.clone());
-                    }
+                let Some(Value::Object(delta)) = d.get("delta") else {
+                    return Err(unreadable(ANTHROPIC, "delta is not an object"));
+                };
+                for (k, v) in delta {
+                    msg.insert(k.clone(), v.clone());
                 }
                 if let Some(Value::Object(u)) = d.get("usage") {
                     let usage = msg.entry("usage").or_insert(json!({}));
+                    if !usage.is_object() {
+                        *usage = json!({});
+                    }
                     for (k, v) in u {
                         if !v.is_null() {
                             usage[k] = v.clone();
@@ -728,6 +750,7 @@ impl Provider for Anthropic {
             // block without its signature. It is not a reply; retry rather than keep it.
             return Err(CallError::StreamInterrupted("the stream ended before message_stop (no stop_reason)".into()));
         }
+        objects_in(ANTHROPIC, "content", data.get("content"))?;
         req.request_ends.push(messages.len());
         let excess = req.request_ends.len().saturating_sub(3);
         req.request_ends.drain(..excess);

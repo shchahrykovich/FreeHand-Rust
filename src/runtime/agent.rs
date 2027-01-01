@@ -1500,6 +1500,7 @@ each got an error result. Re-run them if still needed."
                     CallError::StreamInterrupted(m) => ("StreamInterrupted", Value::Null, m.clone()),
                     CallError::Net(n) => ("ConnectionError", Value::Null, n.message().to_string()),
                     CallError::Json(m) => ("JSONDecodeError", Value::Null, m.clone()),
+                    CallError::Unreadable(m) => ("UnreadableReply", Value::Null, m.clone()),
                     CallError::Cancelled => ("Cancelled", Value::Null, String::new()),
                 };
                 f.insert("error_type".into(), json!(etype));
@@ -1743,10 +1744,15 @@ because waiting does not start a server"),
                 Ok(r) => return Ok(r),
                 Err(SendErr::Final(m)) => return Err(CallFail::Model(m)),
                 Err(SendErr::Call(CallError::Cancelled)) => return Err(CallFail::Cancelled),
-                Err(SendErr::Call(CallError::Json(e))) => {
+                Err(SendErr::Call(e @ (CallError::Json(_) | CallError::Unreadable(_)))) => {
                     self.check_cancel()?;
                     unreadable += 1;
-                    let m = ModelError::new(200, format!("the API returned a response that could not be parsed ({e})"));
+                    let m = match e {
+                        CallError::Json(e) => format!("the API returned a response that could not be parsed ({e})"),
+                        CallError::Unreadable(why) => why,
+                        _ => unreachable!(),
+                    };
+                    let m = ModelError::new(200, m);
                     if unreadable > 1 {
                         return Err(CallFail::Model(m));
                     }
@@ -1858,12 +1864,12 @@ because waiting does not start a server"),
 
     /// Add a call's usage to the session's totals.
     fn charge(&mut self, u: &Value) -> Charge {
-        let int = |v: Option<&Value>| v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64))).unwrap_or(0);
-        let input = int(u.get("input_tokens"));
-        let cached = int(u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")));
-        let written = int(u.get("input_tokens_details").and_then(|d| d.get("cache_write_tokens")));
-        let output = int(u.get("output_tokens"));
-        let reasoning = int(u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")));
+        let count = providers::count;
+        let input = count(u.get("input_tokens"));
+        let cached = count(u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")));
+        let written = count(u.get("input_tokens_details").and_then(|d| d.get("cache_write_tokens")));
+        let output = count(u.get("output_tokens"));
+        let reasoning = count(u.get("output_tokens_details").and_then(|d| d.get("reasoning_tokens")));
         let byok = u.get("byok_cost_usd").is_some();
         let reported = u.get(if byok { "byok_cost_usd" } else { "cost_usd" }).and_then(Value::as_f64);
         // The reported total of a call with the person's own key is better than the price table.

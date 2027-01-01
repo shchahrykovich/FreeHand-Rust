@@ -3,8 +3,8 @@
 
 use super::anthropic::Anthropic;
 use super::{
-    check_json_reply, deployment, host_of, plain, post, text_of, with_header_retry, Answer, Call, CallError, Hooks,
-    Provider, Request, Sse, IMAGE_REMOVED,
+    check_json_reply, count, deployment, host_of, list_in, object_in, objects_in, plain, post, reported, text_in,
+    text_of, with_header_retry, Answer, Call, CallError, Hooks, Provider, Request, Sse, CHAT, IMAGE_REMOVED,
 };
 use crate::pyjson;
 use crate::runtime::imagefiles;
@@ -136,15 +136,17 @@ impl CallAssembler {
     fn add(&mut self, delta: &Value) -> Result<(), CallError> {
         let Some(fields) = delta.as_object() else { return Ok(()) };
         let id = call_id(delta);
-        let part = |key: &str| delta.get("function").and_then(|f| f.get(key)).and_then(Value::as_str).unwrap_or("");
-        let n = self.pick(Self::index_of(fields.get("index")), id.as_deref(), part("name"))?;
+        // Text only: arguments sent as an object must not become a call without them.
+        let part = |key: &str| text_in(CHAT, key, delta.get("function").and_then(|f| f.get(key)));
+        let (name, arguments) = (part("name")?, part("arguments")?);
+        let n = self.pick(Self::index_of(fields.get("index")), id.as_deref(), name)?;
         self.last = Some(n);
         let slot = &mut self.slots[n].1;
         if let Some(id) = id {
             slot["id"] = json!(id);
         }
-        for key in ["name", "arguments"] {
-            let whole = slot["function"][key].as_str().unwrap_or("").to_string() + part(key);
+        for (key, piece) in [("name", name), ("arguments", arguments)] {
+            let whole = slot["function"][key].as_str().unwrap_or("").to_string() + piece;
             slot["function"][key] = json!(whole);
         }
         // Keep vendor tool-call fields (e.g. Gemini `extra_content.google.thought_signature`).
@@ -631,23 +633,15 @@ impl Chat {
     }
 
     pub fn usage(u: &Value) -> Value {
-        let details = u.get("prompt_tokens_details").cloned().unwrap_or(json!({}));
-        let int = |v: Option<&Value>| v.and_then(Value::as_i64).unwrap_or(0);
-        let cached = {
-            let c = int(details.get("cached_tokens"));
-            if c != 0 {
-                c
-            } else {
-                int(u.get("prompt_cache_hit_tokens"))
-            }
-        };
+        let detail = |k: &str| u.get("prompt_tokens_details").and_then(|d| d.get(k));
+        let cached = detail("cached_tokens").filter(|v| truthy(Some(v))).or_else(|| u.get("prompt_cache_hit_tokens"));
         let mut out = json!({
-            "input_tokens": int(u.get("prompt_tokens")),
-            "input_tokens_details": {"cached_tokens": cached,
-                "cache_write_tokens": int(details.get("cache_write_tokens"))},
-            "output_tokens": int(u.get("completion_tokens")),
+            "input_tokens": count(u.get("prompt_tokens")),
+            "input_tokens_details": {"cached_tokens": count(cached),
+                "cache_write_tokens": count(detail("cache_write_tokens"))},
+            "output_tokens": count(u.get("completion_tokens")),
             "output_tokens_details": {
-                "reasoning_tokens": int(u.get("completion_tokens_details").and_then(|d| d.get("reasoning_tokens")))},
+                "reasoning_tokens": count(u.get("completion_tokens_details").and_then(|d| d.get("reasoning_tokens")))},
         });
         if let Some(c) = u.get("cost").filter(|c| c.is_number()) {
             out["cost_usd"] = json!(c.as_f64().unwrap_or(0.0));
@@ -713,22 +707,17 @@ impl Chat {
                 Err(_) => continue,
             };
             if truthy(chunk.get("error")) {
-                let err = if chunk["error"].is_object() {
-                    chunk["error"].clone()
-                } else {
-                    json!({"message": chunk["error"].to_string()})
-                };
-                let code = err.get("code").or_else(|| err.get("type")).and_then(Value::as_str).map(str::to_string);
-                return Err(CallError::stream_failure(code, pyjson::dumps(&json!({"error": err}))));
+                return Err(reported(chunk.get("error")));
             }
             if truthy(chunk.get("model")) {
                 model = chunk["model"].clone();
             }
-            if truthy(chunk.get("usage")) {
-                usage = chunk["usage"].clone();
+            if let Some(u) = chunk.get("usage").filter(|u| u.is_object() && truthy(Some(u))) {
+                usage = u.clone();
             }
-            for choice in chunk.get("choices").and_then(Value::as_array).cloned().unwrap_or_default() {
-                let delta = choice.get("delta").cloned().unwrap_or(json!({}));
+            for choice in list_in(CHAT, "choices", chunk.get("choices"))? {
+                let Some(choice) = object_in(CHAT, "a choice", Some(choice))? else { continue };
+                let delta = object_in(CHAT, "delta", choice.get("delta"))?.unwrap_or(&Value::Null);
                 refused = refused || truthy(delta.get("refusal"));
                 if truthy(delta.get("reasoning_details")) {
                     merge_stream_list(&mut reasoning_details, &delta["reasoning_details"]);
@@ -745,7 +734,8 @@ impl Chat {
                     reasoning += p;
                     hooks.on_stream("response.reasoning_summary_text.delta", &json!({"delta": p}))?;
                 }
-                if let Some(c) = delta.get("content").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+                let c = text_in(CHAT, "content", delta.get("content"))?;
+                if !c.is_empty() {
                     content += c;
                     hooks.on_stream("response.output_text.delta", &json!({"delta": c}))?;
                 }
@@ -813,16 +803,19 @@ impl Chat {
             }
             Answer::Json(v) => {
                 // A service that ignored "stream" answers with one JSON response, which must be a finished one.
-                let data = check_json_reply(v, |d| {
-                    d.get("choices")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .map(|c| {
-                            c.get("message").map(Value::is_object).unwrap_or(false)
-                                && !c.get("finish_reason").map(Value::is_null).unwrap_or(true)
-                        })
-                        .unwrap_or(false)
+                let first = |d: &Value| -> Result<Option<Value>, CallError> {
+                    let choice = list_in(CHAT, "choices", d.get("choices"))?.first();
+                    Ok(object_in(CHAT, "a choice", choice)?.cloned())
+                };
+                let data = check_json_reply(v, |d| match first(d) {
+                    Ok(choice) => choice.is_some_and(|c| {
+                        c.get("message").is_some_and(Value::is_object)
+                            && !c.get("finish_reason").map(Value::is_null).unwrap_or(true)
+                    }),
+                    Err(_) => true, // told apart from an unfinished reply below
                 })?;
+                let message = first(&data)?.and_then(|c| c.get("message").cloned()).unwrap_or_default();
+                objects_in(CHAT, "tool_calls", message.get("tool_calls"))?;
                 Ok(Chat::from_json(&data, &used_call_ids(req.items)))
             }
         }

@@ -13,6 +13,7 @@ pub mod responses;
 use super::auth::{self, AuthError};
 use super::http::{self, NetError, PostError, ReadError, Streamed};
 use crate::pyjson;
+use crate::util::truthy;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -49,6 +50,8 @@ pub enum CallError {
     Net(NetError),
     /// The reply could not be parsed.
     Json(String),
+    /// The service answered, but not in the shape its protocol gives a reply.
+    Unreadable(String),
     Cancelled,
 }
 
@@ -71,6 +74,85 @@ impl CallError {
         });
         CallError::StreamFailure { code, body, retry_after }
     }
+}
+
+/// Custom services can send any JSON. What cannot be read as a reply is their fault to name, not an empty answer.
+pub fn unreadable(protocol: &str, why: impl std::fmt::Display) -> CallError {
+    CallError::Unreadable(format!("it is not in the {protocol} format ({why})"))
+}
+
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// The list in a field of a reply; one that is missing or empty in any way has no elements.
+pub fn list_in<'a>(protocol: &str, name: &str, value: Option<&'a Value>) -> Result<&'a [Value], CallError> {
+    match value.filter(|v| truthy(Some(v))) {
+        None => Ok(&[]),
+        Some(Value::Array(a)) => Ok(a),
+        Some(other) => Err(unreadable(protocol, format!("{name} is {}, not a list", kind_of(other)))),
+    }
+}
+
+/// The object in a field of a reply, or None when it is missing or empty in any way.
+pub fn object_in<'a>(protocol: &str, name: &str, value: Option<&'a Value>) -> Result<Option<&'a Value>, CallError> {
+    match value.filter(|v| truthy(Some(v))) {
+        Some(other) if !other.is_object() => {
+            Err(unreadable(protocol, format!("{name} is {}, not an object", kind_of(other))))
+        }
+        found => Ok(found),
+    }
+}
+
+/// The text in a field of a reply; one that is missing or empty in any way is no text.
+pub fn text_in<'a>(protocol: &str, name: &str, value: Option<&'a Value>) -> Result<&'a str, CallError> {
+    match value.filter(|v| truthy(Some(v))) {
+        None => Ok(""),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Err(unreadable(protocol, format!("{name} is {}, not a string", kind_of(other)))),
+    }
+}
+
+/// A list whose elements are all objects, as `list_in`.
+pub fn objects_in<'a>(protocol: &str, name: &str, value: Option<&'a Value>) -> Result<&'a [Value], CallError> {
+    let list = list_in(protocol, name, value)?;
+    match list.iter().find(|v| !v.is_object()) {
+        Some(odd) => Err(unreadable(protocol, format!("{name} has {} in it, not an object", kind_of(odd)))),
+        None => Ok(list),
+    }
+}
+
+/// A token count. One that is missing or not a number is no reason to lose the answer it came with.
+pub fn count(value: Option<&Value>) -> i64 {
+    let n = match value {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok().map(|n| n as f64),
+        _ => None,
+    };
+    n.filter(|n| n.abs() < 1e15).unwrap_or(0.0) as i64 // no count is larger, and sums must not overflow
+}
+
+/// The error a service reports, as an object also when it is only text.
+pub fn error_dict(error: Option<&Value>) -> Value {
+    match error.filter(|e| truthy(Some(e))) {
+        Some(Value::Object(e)) => Value::Object(e.clone()),
+        Some(Value::String(s)) => json!({"message": s}),
+        Some(other) => json!({"message": other.to_string()}),
+        None => json!({}),
+    }
+}
+
+/// The failure of a reply that says `error` in place of an answer.
+pub fn reported(error: Option<&Value>) -> CallError {
+    let body = pyjson::dumps(&json!({"error": error_dict(error)}));
+    CallError::stream_failure(auth::error_code(&body), body)
 }
 
 /// One tool call from a response.
@@ -401,13 +483,8 @@ pub fn check_json_reply(data: Value, complete: impl Fn(&Value) -> bool) -> Resul
         };
         return Err(CallError::StreamInterrupted(format!("the API returned {kind} instead of a response object")));
     }
-    if crate::util::truthy(data.get("error")) {
-        let err = match &data["error"] {
-            Value::Object(_) => data["error"].clone(),
-            other => json!({"message": other.as_str().map(str::to_string).unwrap_or_else(|| other.to_string())}),
-        };
-        let code = err.get("code").or_else(|| err.get("type")).and_then(Value::as_str).map(str::to_string);
-        return Err(CallError::stream_failure(code, pyjson::dumps(&json!({"error": err}))));
+    if truthy(data.get("error")) {
+        return Err(reported(data.get("error")));
     }
     if !complete(&data) {
         let text: String = pyjson::dumps(&data).chars().take(500).collect();
@@ -508,6 +585,23 @@ mod tests {
             Err(CallError::StreamInterrupted(_))
         ));
         assert!(check_json_reply(json!({"status": "completed"}), |d| d["status"] == "completed").is_ok());
+    }
+
+    #[test]
+    fn token_counts_that_are_no_numbers_are_zero() {
+        for (value, n) in [
+            (json!(7), 7),
+            (json!(7.9), 7),
+            (json!(" 7 "), 7),
+            (json!("n/a"), 0),
+            (json!([7]), 0),
+            (json!(null), 0),
+            (json!(u64::MAX), 0),
+            (json!(-1e300), 0),
+        ] {
+            assert_eq!(count(Some(&value)), n, "{value}");
+        }
+        assert_eq!(count(None), 0);
     }
 
     #[test]

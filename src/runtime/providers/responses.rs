@@ -4,8 +4,8 @@
 //! events, the transport the Python version falls back to.
 
 use super::{
-    check_json_reply, deployment, post, text_of, with_header_retry, Answer, Call, CallError, Hooks, Provider, Request,
-    Sse, IMAGE_REMOVED,
+    check_json_reply, deployment, error_dict, object_in, objects_in, post, text_of, with_header_retry, Answer, Call,
+    CallError, Hooks, Provider, Request, Sse, IMAGE_REMOVED,
 };
 use crate::pyjson;
 use crate::runtime::imagefiles;
@@ -147,14 +147,25 @@ impl ResponseItems {
         }
     }
 
-    fn finish(mut self, event: &Value) -> Value {
-        let mut fin = event.get("response").and_then(Value::as_object).cloned().unwrap_or_default();
+    fn finish(mut self, event: &Value) -> Result<Value, CallError> {
+        let response = object_in(super::RESPONSES, "the response", event.get("response"))?;
+        let mut fin = response.and_then(Value::as_object).cloned().unwrap_or_default();
         if !self.0.is_empty() {
             self.0.sort_by_key(|(key, _)| key.0); // stable, as Python's sorted
             fin.insert("output".into(), Value::Array(self.0.into_iter().map(|(_, item)| item).collect()));
         }
-        Value::Object(fin)
+        check_output(Value::Object(fin))
     }
+}
+
+/// Kept output goes back with every later request, so what the next one could not send is refused here.
+fn check_output(response: Value) -> Result<Value, CallError> {
+    for item in objects_in(super::RESPONSES, "the output", response.get("output"))? {
+        if ty(item) == "message" {
+            objects_in(super::RESPONSES, "message content", item.get("content"))?;
+        }
+    }
+    Ok(response)
 }
 
 /// Assemble a streamed Responses API call into the response object a non-streamed call returns. Output items come
@@ -170,20 +181,18 @@ pub fn read_stream(sse: &mut Sse, hooks: &mut dyn Hooks) -> Result<Value, CallEr
             Ok(d) => d,
             Err(_) => continue,
         };
+        if !d.is_object() {
+            continue; // e.g. a gateway's `null` keep-alive
+        }
         let kind = d.get("type").and_then(Value::as_str).map(str::to_string).or(event).unwrap_or_default();
         hooks.on_stream(&kind, &d)?;
         match kind.as_str() {
             "response.output_item.done" if d.get("item").map(Value::is_object).unwrap_or(false) => {
                 items.add(&d);
             }
-            "response.completed" | "response.incomplete" => return Ok(items.finish(&d)),
+            "response.completed" | "response.incomplete" => return items.finish(&d),
             "response.failed" => {
-                let err = d
-                    .get("response")
-                    .and_then(|r| r.get("error"))
-                    .filter(|e| truthy(Some(e)))
-                    .cloned()
-                    .unwrap_or(json!({}));
+                let err = error_dict(d.get("response").and_then(|r| r.get("error")));
                 let code = err.get("code").and_then(Value::as_str).map(str::to_string);
                 return Err(CallError::stream_failure(code, pyjson::dumps(&json!({"error": err}))));
             }
@@ -384,10 +393,10 @@ impl Provider for Responses {
             Answer::Json(v) => v,
         };
         // read_stream returns only a completed or incomplete response; a JSON answer must be one too.
-        check_json_reply(out, |d| {
+        check_output(check_json_reply(out, |d| {
             matches!(d.get("status").and_then(Value::as_str), Some("completed") | Some("incomplete"))
                 && d.get("output").map(Value::is_array).unwrap_or(true)
-        })
+        })?)
     }
 }
 
@@ -415,14 +424,15 @@ mod tests {
         for (text, index) in
             [("old", Some(1)), ("unindexed", None), ("first", Some(0)), ("updated", Some(1)), ("last", None)]
         {
-            let mut event = json!({"item": text});
+            let mut event = json!({"item": {"id": text}});
             if let Some(i) = index {
                 event["output_index"] = json!(i);
             }
             items.add(&event);
         }
-        let done = items.finish(&json!({"type": "response.incomplete"}));
-        assert_eq!(done, json!({"output": ["first", "updated", "unindexed", "last"]}));
+        let done = items.finish(&json!({"type": "response.incomplete"})).unwrap();
+        let order: Vec<&Value> = done["output"].as_array().unwrap().iter().map(|item| &item["id"]).collect();
+        assert_eq!(order, ["first", "updated", "unindexed", "last"]);
     }
 
     #[test]
