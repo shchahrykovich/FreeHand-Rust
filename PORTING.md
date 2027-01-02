@@ -169,5 +169,6 @@ What was checked by hand against the Python code on the `Upstream` branch (2026-
    waits for one card, the others say "Waiting for the answer to another question."; Python names its page.
 9. A project is renamed in a dialog in `freehand app`, in Python in its row of the sidebar.
 10. The passing notices of `freehand app` appear at the top of the window. In Python they stand above the composer.
-11. An error about an API key shows the name of its variable only when it looks like one (capitals, digits, `_`). Python
-    shows whatever the setting `api_key_env` holds, which can be the key itself, written there by mistake.
+11. The error for a refused or missing API key (HTTP 401) shows the name of its variable only when it looks like one
+    (capitals, digits, `_`). Python, and the other errors about a key here, show whatever the setting `api_key_env`
+    holds, which can be the key itself, written there by mistake.
