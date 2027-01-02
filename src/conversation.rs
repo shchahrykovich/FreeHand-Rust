@@ -262,10 +262,9 @@ impl Conversation {
                     c.end_work(ts);
                     let status = s(&ev, "status");
                     if !["replied", "done", "interrupted", "cancelled"].contains(&status) && !status.is_empty() {
-                        let summary = s(&ev, "summary");
-                        let text = if status == "error" { summary.to_string() } else { format!("{status}: {summary}") };
-                        if !matches!(c.entries.last(), Some(Entry::Note { text: t, .. }) if *t == text) {
-                            c.entries.push(Entry::Note { text, error: status == "error" });
+                        let note = ending(status, s(&ev, "summary"));
+                        if c.entries.last() != Some(&note) {
+                            c.entries.push(note);
                         }
                     }
                 }
@@ -477,10 +476,7 @@ impl Conversation {
                 }
             }
             "interrupted" => self.entries.push(Entry::Note { text: summary.to_string(), error: false }),
-            _ => self.entries.push(Entry::Note {
-                text: if status == "error" { summary.to_string() } else { format!("{status}: {summary}") },
-                error: status == "error",
-            }),
+            _ => self.entries.push(ending(status, summary)),
         }
         self.streamed = false;
         self.phase = Phase::Thinking;
@@ -505,6 +501,12 @@ impl Conversation {
     pub fn last_reply(&self) -> Option<&str> {
         self.entries.iter().rev().find_map(|e| if let Entry::Reply(t) = e { Some(t.as_str()) } else { None })
     }
+}
+
+/// How a turn that did not reply ended. A failure is one that "Try again" may be offered for.
+fn ending(status: &str, summary: &str) -> Entry {
+    let error = ["error", "context_full"].contains(&status);
+    Entry::Note { text: if error { summary.to_string() } else { format!("{status}: {summary}") }, error }
 }
 
 #[cfg(test)]

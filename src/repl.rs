@@ -19,6 +19,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("/new", "start a new session in this directory"),
     ("/resume", "switch to an earlier session (/resume ID)"),
     ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
+    ("/retry-compact", "retry a failed summary and continue the same request (may incur charges)"),
     ("/rename", "give this session a title"),
     ("/status", "model, credentials, context and cost of this session"),
     ("/model", "switch the model: pick from a list, or /model NAME"),
@@ -280,9 +281,27 @@ impl Repl {
             self.fresh = false;
         }
         record_message(&self.dir, at, text);
+        self.turn(|agent| agent.submit(&body, vec![], true));
+    }
+
+    /// /retry-compact: after a failed summary, another one, and then the request it should have made room for. It adds
+    /// no message.
+    pub fn retry_compaction(&mut self, arg: &str) {
+        self.agent.sync(); // another window may have gone on with the session
+        if !arg.is_empty() || !self.agent.summary_can_be_retried() {
+            self.say("No failed summary to retry. Use /retry-compact without arguments after a failed summary.");
+            return;
+        }
+        session::apply_conversation_settings(&mut self.agent);
+        let turn = self.agent.meta.get("turn").and_then(Value::as_i64).unwrap_or(0);
+        self.turn(|agent| agent.resume(turn));
+    }
+
+    /// Run a turn and say how it ended.
+    fn turn(&mut self, run: impl FnOnce(&mut Agent) -> Result<(String, String), TurnError>) {
         watch_interrupts(&self.agent.shared);
         let t0 = std::time::Instant::now();
-        let result = self.agent.submit(&body, vec![], true);
+        let result = run(&mut self.agent);
         self.renderer.lock().unwrap().close_line();
         match result {
             Ok((status, summary)) => {
@@ -292,6 +311,8 @@ impl Repl {
                     let mut r = self.renderer.lock().unwrap();
                     if status == "error" {
                         r.error(&summary);
+                    } else if status == "context_full" {
+                        r.error(&context_full(&summary, self.agent.summary_can_be_retried()));
                     } else {
                         r.warn(&format!("{status}: {summary}"));
                     }
@@ -369,7 +390,7 @@ impl Repl {
             "/help" | "/?" => {
                 let mut r = self.renderer.lock().unwrap();
                 for (c, about) in HELP {
-                    r.dim(&format!("  {c:<10} {about}"));
+                    r.dim(&format!("  {c:<14} {about}"));
                 }
                 r.dim("  !command   run a command here and share its output with the model");
             }
@@ -394,6 +415,7 @@ impl Repl {
                 }
                 Err(e) => self.renderer.lock().unwrap().error(&e),
             },
+            "/retry-compact" => self.retry_compaction(arg),
             "/rename" => {
                 if arg.is_empty() {
                     self.say("Give the title after /rename.");
@@ -512,6 +534,17 @@ impl Repl {
     }
 }
 
+/// A turn that ended because the context is full, and what the person can do.
+fn context_full(summary: &str, retry: bool) -> String {
+    let hint = if retry {
+        "Use /retry-compact to retry summarizing and continue here without resending your message. This may incur \
+         charges."
+    } else {
+        "This request still needs more space. Try a smaller attachment or a shorter selection."
+    };
+    format!("{summary}. {hint}")
+}
+
 /// Python's `f"{x:.6g}"`, for an amount that is not negative.
 fn six_digits(x: f64) -> String {
     if x == 0.0 {
@@ -587,6 +620,14 @@ mod tests {
         assert_eq!(prices["gw/claude-opus-5-5"], "in $4  read $0.2  write $5  out $20");
         assert_eq!(prices.len(), 5);
         assert!(standard_prices(["atlas"].into_iter(), &Map::new()).is_empty());
+    }
+
+    #[test]
+    fn a_full_context_offers_another_summary_only_after_a_failed_one() {
+        assert!(
+            context_full("the context is full", true).starts_with("the context is full. Use /retry-compact to retry")
+        );
+        assert!(!context_full("the context is full", false).contains("/retry-compact"));
     }
 
     #[test]

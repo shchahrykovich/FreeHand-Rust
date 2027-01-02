@@ -251,6 +251,15 @@ pub fn responses_text(text: &str) -> Reply {
     ]))
 }
 
+/// A reply that is complete and says nothing.
+pub fn responses_empty() -> Reply {
+    Reply::Sse(sse(&[json!({"type": "response.completed", "response": {"status": "completed", "usage": usage()}})]))
+}
+
+pub fn too_long() -> Reply {
+    Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into())
+}
+
 pub fn chat_text(text: &str) -> Reply {
     let chunk = json!({"model": "m", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]});
     Reply::Sse(sse(&[chunk]) + "data: [DONE]\n\n")

@@ -146,7 +146,8 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
                         // only the newest failure can be tried again
                         let failed = chat.failed_turn().filter(|_| *error && i + 1 == entries.len());
                         ui.add_space(if *error { 12.0 } else { 8.0 });
-                        if note(ui, text, *error, failed.is_some(), &p) {
+                        let again = failed.map(|_| if chat.summary_failed() { Again::Summary } else { Again::Request });
+                        if note(ui, text, *error, again, &p) {
                             actions.extend(failed.map(Action::Resume));
                         }
                         ui.add_space(if *error { 12.0 } else { 8.0 });
@@ -170,10 +171,18 @@ pub fn conversation(ui: &mut Ui, s: Shown, cache: &mut MdCache, actions: &mut Ve
     });
 }
 
+/// What the button in a failure's box does once more.
+#[derive(Clone, Copy, PartialEq)]
+enum Again {
+    Request,
+    /// The summary that should have made room, and then the request (`.compact-retry`).
+    Summary,
+}
+
 /// How a turn ended (`.receipt`). A failure is the one line here the person must not miss: it is tinted as the retry
 /// before it was, in red, but its words stay the colour of text, since a paragraph of red is hard to read. With *again*
-/// it has a button "Try again"; true when that was clicked.
-fn note(ui: &mut Ui, text: &str, error: bool, again: bool, p: &Palette) -> bool {
+/// it has a button "Try again", or under the text one that retries the summary; true when that was clicked.
+fn note(ui: &mut Ui, text: &str, error: bool, again: Option<Again>, p: &Palette) -> bool {
     const AGAIN: f32 = 78.0;
     let label = |size, color| egui::Label::new(RichText::new(text).font(theme::font(size)).color(color)).wrap();
     if !error {
@@ -184,30 +193,38 @@ fn note(ui: &mut Ui, text: &str, error: bool, again: bool, p: &Palette) -> bool 
         ui.spacing_mut().interact_size.y = 20.0;
         ui.horizontal_top(|ui| {
             alert_mark(ui, p.red);
-            let width = ui.available_width() - if again { AGAIN + 8.0 } else { 0.0 };
-            ui.vertical(|ui| {
+            let width = ui.available_width() - if again == Some(Again::Request) { AGAIN + 8.0 } else { 0.0 };
+            let below = ui.vertical(|ui| {
                 ui.set_width(width);
                 ui.add_space(1.0); // the text's line is 18 points high, the mark's 20
                 ui.add(label(theme::M, p.ink));
+                if again != Some(Again::Summary) {
+                    return false;
+                }
+                let hint = "Your messages are saved. Retrying may incur charges.";
+                ui.add(egui::Label::new(RichText::new(hint).font(theme::font(theme::M)).color(p.muted)).wrap());
+                ui.add_space(4.0);
+                again_button(ui, "Retry compaction and continue", None, p)
             });
-            again && again_button(ui, AGAIN, p)
+            below.inner || (again == Some(Again::Request) && again_button(ui, "Try again", Some(AGAIN), p))
         })
         .inner
     };
     tinted(p, p.red, 0.09).show(ui, row).inner
 }
 
-/// "Try again" at the end of a failure's box (`.receipt.err .again`); true when it was clicked.
-fn again_button(ui: &mut Ui, width: f32, p: &Palette) -> bool {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::click());
+/// The button in a failure's box (`.receipt.err .again`), as wide as its words without a *width*; true when it was
+/// clicked.
+fn again_button(ui: &mut Ui, label: &str, width: Option<f32>, p: &Palette) -> bool {
+    let words = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), theme::font_medium(theme::S), p.ink));
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(width.unwrap_or(words.size().x + 20.0), 22.0), Sense::click());
     if r.hovered() {
         ui.painter().rect_filled(rect, theme::RADIUS_S, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let edge = Stroke::new(1.0, p.ink.gamma_multiply(0.16));
     ui.painter().rect_stroke(rect, theme::RADIUS_S, edge, egui::StrokeKind::Inside);
-    let font = theme::font_medium(theme::S);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Try again", font, p.ink);
+    ui.painter().galley(rect.center() - words.size() / 2.0, words, p.ink);
     r.on_hover_text("Continue from the last saved step").clicked()
 }
 
@@ -1087,21 +1104,21 @@ mod tests {
     #[test]
     fn a_failed_turn_and_a_retry_have_a_mark_and_calm_text() {
         let p = theme::palette(true);
-        let failure = |text: &str, again: bool| {
+        let failure = |text: &str, again: Option<Again>| {
             painted(400.0, |ui| {
                 note(ui, text, true, again, &p);
             })
         };
-        let failed = failure("HTTP 401", false);
+        let failed = failure("HTTP 401", None);
         assert_eq!(text_color(&failed, "HTTP 401"), p.ink);
         let area = filled(&failed, p.bg.lerp_to_gamma(p.red, 0.09));
         assert!(area.width() <= 400.5, "{area:?}");
-        let long = failure(&"HTTP 502 from the service ".repeat(12), true);
+        let long = failure(&"HTTP 502 from the service ".repeat(12), Some(Again::Request));
         assert_eq!(text_color(&long, "Try again"), p.ink);
         let area = filled(&long, p.bg.lerp_to_gamma(p.red, 0.09));
         assert!(area.right() <= 400.5 && area.height() > 60.0, "the reason wraps beside the button: {area:?}");
         let stopped = painted(760.0, |ui| {
-            note(ui, "Interrupted", false, false, &p);
+            note(ui, "Interrupted", false, None, &p);
         });
         assert_eq!(text_color(&stopped, "Interrupted"), p.faint);
         let retry = painted(760.0, |ui| event(ui, "HTTP 500; retrying in 2s", true, &p));
@@ -1111,6 +1128,35 @@ mod tests {
         let long = painted(400.0, |ui| event(ui, &"HTTP 500 again and again ".repeat(12), true, &p));
         let area = filled(&long, p.bg.lerp_to_gamma(p.amber, 0.13));
         assert!(area.right() <= 400.5 && area.height() > 60.0, "a long reason wraps: {area:?}");
+    }
+
+    #[test]
+    fn a_failed_summary_has_its_own_button_under_the_reason_also_in_a_narrow_window() {
+        // Upstream #1537.
+        let p = theme::palette(true);
+        for width in [320.0, 760.0] {
+            let shapes = painted(width, |ui| {
+                note(ui, &"The context is full. ".repeat(6), true, Some(Again::Summary), &p);
+            });
+            let area = filled(&shapes, p.bg.lerp_to_gamma(p.red, 0.09));
+            assert!(area.right() <= width + 0.5, "{area:?}");
+            let place = |start: &str| {
+                let found = shapes.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(start) => Some(t.visual_bounding_rect()),
+                    _ => None,
+                });
+                found.unwrap_or_else(|| panic!("no text {start:?}"))
+            };
+            let (reason, hint) = (place("The context"), place("Your messages are saved. Retrying may incur charges."));
+            let button = place("Retry compaction and continue");
+            assert!(reason.bottom() <= hint.top() && hint.bottom() <= button.top(), "{reason:?} {hint:?} {button:?}");
+            let edge = shapes.iter().find_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect.contains_rect(button) && r.rect != area => Some(r.rect),
+                _ => None,
+            });
+            let edge = edge.unwrap_or_else(|| panic!("the edge of the button is not around its words: {button:?}"));
+            assert!(area.contains_rect(edge) && edge.width() > button.width() + 10.0, "{edge:?} {button:?}");
+        }
     }
 
     #[test]

@@ -675,7 +675,6 @@ fn the_fallback_needs_a_known_window_before_the_overflow() {
 
 #[test]
 fn the_fallback_summarizes_once_on_overflow_then_retries() {
-    let too_long = || Reply::Status(400, r#"{"error": {"message": "prompt is too long"}}"#.into());
     let fake = serve(vec![too_long(), responses_text("checkpoint"), responses_text("finished")]);
     let (_tmp, _root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
     assert_eq!(a.run_turn(true).unwrap(), ("replied".to_string(), "finished".to_string()));
@@ -694,6 +693,97 @@ fn the_fallback_summarizes_once_on_overflow_then_retries() {
     a.items.truncate(1);
     assert_eq!(a.run_turn(true).unwrap().0, "context_full");
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_failed_summary_says_what_was_wrong_with_it_and_keeps_the_context() {
+    // Upstream #1537: one sentence named four possible reasons.
+    let message = |content: Value, status: &str| {
+        let item = json!({"type": "message", "id": "m", "role": "assistant", "content": [content]});
+        Reply::Sse(sse(&[
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            json!({"type": format!("response.{status}"), "response": {"status": status, "usage": usage(),
+                "incomplete_details": {"reason": "max_output_tokens"}}}),
+        ]))
+    };
+    for (reply, reason) in [
+        (responses_empty(), "the model returned an empty summary"),
+        (message(json!({"type": "output_text", "text": "half"}), "incomplete"), "stopped before finishing the summary"),
+        (message(json!({"type": "refusal", "refusal": "No."}), "completed"), "the model declined to summarize"),
+        (responses_call("c1", "touch ran"), "requested a tool while summarizing; no tool was run"),
+    ] {
+        let fake = serve(vec![reply]);
+        let (_tmp, root, mut a) = long_conversation(&fake, json!({"keep_recent_tokens": 1500}));
+        let before = a.items.clone();
+        assert!(!a.compact_context(true).unwrap(), "{reason}");
+        let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+        let events = journal.lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let errors: Vec<Value> =
+            events.filter(|e| e["kind"] == "compaction_failed").map(|e| e["error"].clone()).collect();
+        assert!(errors.len() == 1 && errors[0].as_str().unwrap().contains(reason), "{reason}: {errors:?}");
+        assert!(a.items == before && compaction_archives(&root).is_empty(), "{reason}");
+    }
+}
+
+#[test]
+fn a_failed_summary_is_retried_after_a_restart_without_another_message() {
+    // Upstream #1537: the turn was over, and only a new message could start another summary.
+    for succeeds in [true, false] {
+        let mut replies = vec![too_long(), responses_empty()];
+        replies.extend(if succeeds {
+            vec![responses_text("checkpoint"), responses_text("finished")]
+        } else {
+            vec![responses_empty()]
+        });
+        let fake = serve(replies);
+        let (_tmp, root, mut a) = long_conversation(&fake, json!({"enabled": false, "keep_recent_tokens": 1500}));
+        a.save_transcript(true).unwrap();
+        assert_eq!(a.submit("the new question", vec![], true).unwrap().0, "context_full");
+        assert_eq!(fake.requests.lock().unwrap().len(), 2, "the request and its summary");
+        let (before, turn) = (a.items.clone(), a.meta["turn"].as_i64().unwrap());
+        assert_eq!(saved_meta(&root)["retry_compaction"], true);
+
+        let mut reopened = agent(&root);
+        reopened.start().unwrap();
+        assert!(reopened.can_resume(turn) && !reopened.can_resume(turn - 1));
+        let (status, _) = reopened.resume(turn).unwrap();
+        let sent = fake.requests.lock().unwrap().len();
+        if succeeds {
+            assert_eq!((status.as_str(), sent), ("replied", 4), "the summary comes first, then the same request");
+            let asked = json!(reopened.items).to_string().matches("the new question").count();
+            assert!(asked == 1 && first_text(&reopened).starts_with(SUMMARIZED));
+            assert_eq!(saved_meta(&root).get("retry_compaction"), None);
+        } else {
+            assert_eq!((status.as_str(), sent), ("context_full", 3), "the request that is too long is not sent again");
+            assert!(reopened.items == before && transcript(&root) == before);
+            assert!(reopened.can_resume(reopened.meta["turn"].as_i64().unwrap()));
+        }
+        let stale = reopened.resume(turn);
+        assert!(matches!(stale, Err(TurnError::Io(m)) if m == "This failed request is no longer current."));
+
+        let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+        let events: Vec<Value> = journal.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(events.iter().filter(|e| e["kind"] == "user").count(), 1);
+        let ends: Vec<&Value> = events.iter().filter(|e| e["kind"] == "turn_end").collect();
+        assert_eq!(ends.len(), if succeeds { 1 } else { 2 });
+        let keys: Vec<&String> = ends[0].as_object().unwrap().keys().rev().take(3).collect();
+        assert_eq!(keys, ["retry_compaction", "summary", "status"], "the key order of the Python journal");
+        assert_eq!((&ends[0]["status"], &ends[0]["retry_compaction"]), (&json!("context_full"), &json!(true)));
+    }
+}
+
+#[test]
+fn a_full_context_with_nothing_to_summarize_offers_no_retry() {
+    let fake = serve(vec![too_long()]);
+    let (_tmp, root) = session(&fake, json!({"model": "gpt-6.1-sol"}), "unused");
+    let mut a = agent(&root);
+    a.start().unwrap();
+    assert_eq!(a.submit("one very long message", vec![], true).unwrap().0, "context_full");
+    assert!(!a.can_resume(a.meta["turn"].as_i64().unwrap()));
+    assert_eq!(saved_meta(&root).get("retry_compaction"), None);
+    let journal = std::fs::read_to_string(root.join("log/journal.jsonl")).unwrap();
+    let end: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!((&end["kind"], &end["retry_compaction"]), (&json!("turn_end"), &json!(false)));
 }
 
 #[test]
@@ -1470,6 +1560,13 @@ fn a_key_variable_that_is_not_set_is_not_called_a_rejected_key() {
          in Freehand's environment. Set it where Freehand starts, or save a key with `freehand login`."
     );
     assert_eq!(fake.requests.lock().unwrap()[0].header("authorization"), None);
+
+    // the key itself, written where its variable's name belongs, is not repeated in the history
+    let fake = serve(vec![Reply::Status(401, r#"{"error": {"message": "No key."}}"#.into())]);
+    let (d, (_, said)) = first_turn(json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base),
+        "model": "some-model", "api_key_env": "sk-pasted-by-mistake"}));
+    assert!(said.contains("No key. The configured key variable is not set in Freehand's environment."), "{said}");
+    assert!(!std::fs::read_to_string(d.join("log/journal.jsonl")).unwrap().contains("sk-pasted"));
 }
 
 #[test]

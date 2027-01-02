@@ -219,6 +219,67 @@ fn try_again_goes_on_from_the_failed_request_without_another_message() {
     assert!(last.contains("hi\\n[exit 0"), "the finished command is not run again: {last}");
 }
 
+/// A conversation whose second message did not fit, and whose summary failed.
+fn with_a_failed_summary(rest: Vec<Reply>) -> (Fake, tempfile::TempDir, Chat) {
+    let mut replies = vec![responses_text(&"Earlier report. ".repeat(1000)), too_long(), responses_empty()];
+    replies.extend(rest);
+    let fake = serve(replies);
+    setup();
+    let work = tempfile::tempdir().unwrap();
+    let cwd = work.path().canonicalize().unwrap();
+    freehand::session::set_trust(&cwd, true).unwrap();
+    let mut settings = overrides(&fake);
+    settings.insert("compaction".into(), json!({"keep_recent_tokens": 400, "enabled": false}));
+    let mut chat = Chat::new_with(&cwd, true, settings);
+    for text in ["Prepare the report", "Check the saved report"] {
+        chat.send(text, nothing()).unwrap();
+        wait(&mut chat);
+    }
+    (fake, work, chat)
+}
+
+#[test]
+fn a_failed_summary_is_retried_from_the_window_without_another_message() {
+    // Upstream #1537.
+    let (fake, _work, mut chat) =
+        with_a_failed_summary(vec![responses_text("Report ready"), responses_text("Checked.")]);
+    let turn = chat.failed_turn().expect("a failed summary can be tried again");
+    let dir = chat.dir.clone().unwrap();
+    let last = |chat: &Chat| match chat.conv.entries.last() {
+        Some(Entry::Note { text, error: true }) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(last(&chat).starts_with("the context no longer fits"), "{}", last(&chat));
+    let reopened = Chat::open(&dir).unwrap();
+    assert_eq!((reopened.failed_turn(), last(&reopened)), (Some(turn), last(&chat)), "after a restart too");
+
+    chat.resume(turn, nothing()).unwrap();
+    wait(&mut chat);
+    assert_eq!(chat.conv.entries.last(), Some(&Entry::Reply("Checked.".into())));
+    assert_eq!((chat.failed_turn(), fake.requests.lock().unwrap().len()), (None, 5));
+    for entries in [&chat.conv.entries, &Chat::open(&dir).unwrap().conv.entries] {
+        assert!(!entries.iter().any(|e| matches!(e, Entry::Note { .. })), "the failure is over: {entries:?}");
+        assert_eq!(entries.iter().filter(|e| matches!(e, Entry::User { .. })).count(), 2);
+    }
+}
+
+#[test]
+fn a_failed_summary_is_retried_from_the_terminal_once() {
+    let (fake, work, chat) = with_a_failed_summary(vec![responses_text("Report ready"), responses_text("Checked.")]);
+    let dir = chat.dir.clone().unwrap();
+    drop(chat);
+    let mut repl = freehand::repl::Repl::open(&dir, work.path()).unwrap();
+    let sent = || fake.requests.lock().unwrap().len();
+    repl.retry_compaction("now");
+    assert_eq!(sent(), 3, "it takes no argument");
+    repl.retry_compaction("");
+    assert_eq!((repl.agent.meta["status"].as_str(), sent()), (Some("idle"), 5));
+    repl.retry_compaction("");
+    assert_eq!(sent(), 5, "there is nothing to retry any more");
+    let records: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("messages.json")).unwrap()).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 2, "no message was added");
+}
+
 const PING: &str = ": keep-alive\n\n";
 
 /// A reply that takes a moment and then ends as this event stream.

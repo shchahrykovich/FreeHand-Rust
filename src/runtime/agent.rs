@@ -599,6 +599,8 @@ pub struct Agent {
     pending_summaries: Vec<String>,
     compacting: bool,
     summary_input: Option<SummaryInput>,
+    /// The last summary was asked for and could not be used: asking once more may help.
+    summary_failed: bool,
     response_started: bool,
     retry_waited: f64,
     no_stream_options: bool,
@@ -863,6 +865,7 @@ impl Agent {
             pending_summaries: vec![],
             compacting: false,
             summary_input: None,
+            summary_failed: false,
             response_started: false,
             retry_waited: 0.0,
             no_stream_options: false,
@@ -1646,6 +1649,11 @@ because waiting does not start a server"),
         } else {
             String::new()
         };
+        // What is no variable's name may be the key itself, written in the wrong place.
+        let named = |env: &str| {
+            let plain = env.bytes().all(|b| b == b'_' || b.is_ascii_uppercase() || b.is_ascii_digit());
+            plain.then(|| format!("${env}"))
+        };
         let s = exc.status;
         match s {
             0 => format!("No answer from {host}{retried}: {detail}"),
@@ -1654,12 +1662,17 @@ because waiting does not start a server"),
                     _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
                     Some(env) if providers::api_key(&env).is_none() => {
                         return format!(
-                            "{host} asked for an API key and none was available (HTTP 401): {detail} ${env} is not set \
+                            "{host} asked for an API key and none was available (HTTP 401): {detail} {} is not set \
                              in Freehand's environment. Set it where Freehand starts, or save a key with {}.",
+                            named(&env).unwrap_or("The configured key variable".into()),
                             self.login_hint
                         )
                     }
-                    Some(env) => format!("Check the key in ${env}, or save a new one with {}.", self.login_hint),
+                    Some(env) => format!(
+                        "Check the key in {}, or save a new one with {}.",
+                        named(&env).unwrap_or("the configured key variable".into()),
+                        self.login_hint
+                    ),
                     // nothing was sent to refuse: the provider's own key stays with the provider's own address
                     None => {
                         return format!(
@@ -1996,6 +2009,7 @@ because waiting does not start a server"),
     /// `compact_context`, returning what a rejected summary is rolled back to. The last accepted file will not do: it
     /// can predate queued input or an unverified edit.
     fn compact(&mut self, force: bool) -> Result<Option<Rollback>, Cancelled> {
+        self.summary_failed = false;
         let mut opts = compaction::settings(&self.cfg);
         let enabled = truthy(opts.get("enabled"));
         let before = self.context_tokens();
@@ -2111,12 +2125,17 @@ because waiting does not start a server"),
                             })
                         })
                         .unwrap_or(false);
-                if resp.get("status").and_then(Value::as_str) != Some("completed")
-                    || !calls.is_empty()
-                    || reply.trim().is_empty()
-                    || refused
-                {
-                    return Err("the summary was empty, incomplete, refused, or contained tool calls".into());
+                if refused {
+                    return Err("the model declined to summarize the conversation".into());
+                }
+                if !calls.is_empty() {
+                    return Err("the model requested a tool while summarizing; no tool was run".into());
+                }
+                if resp.get("status").and_then(Value::as_str) != Some("completed") {
+                    return Err("the model stopped before finishing the summary".into());
+                }
+                if reply.trim().is_empty() {
+                    return Err("the model returned an empty summary".into());
                 }
                 parts.push(format!(
                     "{}{}",
@@ -2136,6 +2155,7 @@ because waiting does not start a server"),
             Err(e) if e == "\u{0}cancelled" => return Err(Cancelled),
             Err(e) => {
                 // Keep the error out of model context; the person's original history remains authoritative.
+                self.summary_failed = true;
                 self.compaction_event("compaction_failed", json!({"error": e}));
                 return Ok(None);
             }
@@ -2156,6 +2176,7 @@ because waiting does not start a server"),
             || compaction::estimate(&Value::Array(replacement.clone()))
                 >= compaction::estimate(&Value::Array(original.clone()))
         {
+            self.summary_failed = true;
             self.compaction_event("compaction_failed", json!({"error": "the summary would not reduce the context"}));
             return Ok(None);
         }
@@ -2569,14 +2590,21 @@ because waiting does not start a server"),
         self.submit_with(text, images, clear_cancel, true, Agent::interrupted)
     }
 
-    /// Whether the model call of *turn* failed and nothing has followed it.
+    /// Whether the model call of *turn* failed, or the summary that should have made room for it, and nothing has
+    /// followed it.
     pub fn can_resume(&self, turn: i64) -> bool {
-        let failed = self.meta.get("status").and_then(Value::as_str) == Some("error");
+        let failed = self.meta.get("status").and_then(Value::as_str) == Some("error") || self.summary_can_be_retried();
         !self.items.is_empty() && failed && ival(&self.meta, "turn") == turn
     }
 
+    /// The last turn ended with a full context because its summary failed: `resume` starts with a new summary.
+    pub fn summary_can_be_retried(&self) -> bool {
+        self.meta.get("status").and_then(Value::as_str) == Some("context_full")
+            && self.meta.get("retry_compaction") == Some(&json!(true))
+    }
+
     /// Interactive: go on from the model call that failed at *turn*, with the conversation as it was saved and no new
-    /// message. Fails when another turn has begun since.
+    /// message; after a failed summary, with another summary first. Fails when another turn has begun since.
     pub fn resume(&mut self, turn: i64) -> Result<(String, String), TurnError> {
         self.locked_turn(Submission::Resume(turn), true, true, Agent::interrupted)
     }
@@ -2628,6 +2656,7 @@ because waiting does not start a server"),
             Submission::Message(text, _) if !interactive => Some(*text),
             _ => None,
         };
+        let retry_summary = matches!(what, Submission::Resume(_)) && self.summary_can_be_retried();
         match what {
             // Another process may have advanced the session since the button was clicked.
             Submission::Resume(turn) if !self.can_resume(turn) => {
@@ -2644,6 +2673,7 @@ because waiting does not start a server"),
                 self.journal("user", json!({"text": text, "images": images.len()}));
             }
         }
+        self.meta.shift_remove("retry_compaction");
         self.meta.insert("status".into(), json!("running"));
         self.save_transcript(true)?;
         if self.edited_pending {
@@ -2652,7 +2682,7 @@ because waiting does not start a server"),
         if let (Some(text), Some(record)) = (headless, &mut self.headless_message) {
             record(text, before);
         }
-        let (mut status, summary) = match self.run_turn(interactive) {
+        let (mut status, summary) = match self.turn_steps(interactive, retry_summary) {
             // An error that is only shown disappears on reload. The history gets its kind, in the words of the Python
             // code, never the text of an arbitrary error.
             Err(TurnError::Io(_)) => ("error".into(), "The turn failed unexpectedly (OSError).".into()),
@@ -2664,7 +2694,13 @@ because waiting does not start a server"),
         let ok = status == "replied";
         self.meta.insert("status".into(), json!(if ok { "idle".to_string() } else { status.clone() }));
         self.meta.insert("finish_summary".into(), if ok { Value::Null } else { json!(summary) });
-        if status == "error" {
+        if status == "context_full" {
+            let retry = self.summary_failed;
+            if retry {
+                self.meta.insert("retry_compaction".into(), json!(true));
+            }
+            self.journal("turn_end", json!({"status": status, "summary": summary, "retry_compaction": retry}));
+        } else if status == "error" {
             self.journal("turn_end", json!({"status": status, "summary": summary}));
         }
         self.save_meta();
@@ -2719,6 +2755,11 @@ because waiting does not start a server"),
     /// replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
     /// condition is reached.
     pub fn run_turn(&mut self, interactive: bool) -> Result<(String, String), TurnError> {
+        self.turn_steps(interactive, false)
+    }
+
+    /// `run_turn`; with *retry_summary* it starts with the summary that failed before.
+    fn turn_steps(&mut self, interactive: bool, mut retry_summary: bool) -> Result<(String, String), TurnError> {
         // A session can move between an interactive interface and a headless script.
         if self.interactive != interactive {
             self.interactive = interactive;
@@ -2728,6 +2769,7 @@ because waiting does not start a server"),
         }
         let persistent = self.persistent();
         let mut deadline = if persistent && !interactive { latest_deadline(&self.items) } else { None };
+        self.summary_failed = false;
         let start_turn = ival(&self.meta, "turn");
         let mut empty_replies = 0;
         let mut progress = if self.cfg.get("progress_updates") == Some(&json!(true)) {
@@ -2782,7 +2824,11 @@ because waiting does not start a server"),
             let turn = ival(&self.meta, "turn") + 1;
             self.meta.insert("turn".into(), json!(turn));
             if rollback.is_none() {
-                rollback = self.compact(false)?;
+                rollback = self.compact(retry_summary)?;
+                // The request is known to be too long: it is not sent again when the summary has failed again.
+                if std::mem::take(&mut retry_summary) && rollback.is_none() {
+                    return Ok(("context_full".into(), self.context_full()));
+                }
             }
             if let Some(reason) = self.budget_stop() {
                 return Ok(("stopped_max_cost".into(), reason));

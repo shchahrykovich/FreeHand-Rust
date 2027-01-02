@@ -296,6 +296,11 @@ impl Chat {
         agent.meta.get("turn").and_then(Value::as_i64).filter(|turn| agent.can_resume(*turn))
     }
 
+    /// What failed in that turn was the summary that should have made room for the request.
+    pub fn summary_failed(&self) -> bool {
+        self.agent.as_ref().is_some_and(Agent::summary_can_be_retried)
+    }
+
     /// "Try again": retry the request that failed at *turn* with the saved conversation. It adds no message, and a
     /// second click is never queued as one.
     pub fn resume(&mut self, turn: i64, notify: Notify) -> Result<(), String> {
