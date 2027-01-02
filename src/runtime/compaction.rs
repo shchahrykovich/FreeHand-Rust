@@ -347,7 +347,13 @@ pub fn overflow(code: Option<&str>, body: &str) -> bool {
                     r"maximum context|prompt (?:is )?too long|input token count.*exceeds|maximum prompt length|",
                     r"prompt token limit exceeded|exceeded model token limit|context window exceeds|",
                     r"reduce the length of the messages|exceeds the available context size|",
-                    r"exceeded the model's context size",
+                    r"exceeded the model's context size|input is too long for requested model|",
+                    r"prompt exceeds max length|range of input length should be|",
+                    r"prompt token count of \d+ exceeds the limit of \d+|",
+                    r"exceeds (?:the )?maximum allowed input length|",
+                    r"input (?:\([\d,]+ tokens\) )?is longer than the model'?s context length|",
+                    r"initial prompt is greater than the context length|",
+                    r"prompt has [\d,]+ tokens, but the configured context size is",
                 ))
                 .unwrap()
             })
@@ -408,6 +414,33 @@ mod tests {
         assert!(overflow(None, "Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."));
         assert!(overflow(Some("context_length_exceeded"), ""));
         assert!(!overflow(None, "rate limit: maximum context"));
+    }
+
+    #[test]
+    fn overflow_in_the_words_of_each_service() {
+        // Upstream #817: without a match the turn ended as a plain error, with no fallback summary.
+        for body in [
+            r#"{"message":"Input is too long for requested model."}"#,
+            r#"{"error":{"code":"invalid_parameter_error","message":"Range of input length should be [1, 129024]"}}"#,
+            r#"{"error":{"code":"1261","message":"Prompt exceeds max length"}}"#,
+            "prompt token count of 140000 exceeds the limit of 128000",
+            "Input length 300000 exceeds the maximum allowed input length of 262144 tokens.",
+            "The input (300000 tokens) is longer than the model's context length (131072 tokens).",
+            "The number of tokens to keep from the initial prompt is greater than the context length.",
+            "Prompt has 140,000 tokens, but the configured context size is 131,072 tokens",
+        ] {
+            assert!(overflow(None, body), "{body}");
+        }
+        // a limit on the output, and throttling: a summary would not help
+        for body in [
+            "output token count of 8192 exceeds the limit of 4096",
+            "The requested output is longer than the model's context length.",
+            "max_output_tokens is greater than the context length",
+            "Requested 8192 output tokens, but the configured context size is 4096 tokens",
+            "ThrottlingException: Too many tokens, please wait before trying again.",
+        ] {
+            assert!(!overflow(None, body), "{body}");
+        }
     }
 
     #[test]
