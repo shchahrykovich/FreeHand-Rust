@@ -888,6 +888,24 @@ impl App {
         });
     }
 
+    /// The passing notice at the top of the window.
+    fn notice(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(t) = self.toast.as_ref().filter(|t| util::now() <= t.until) else {
+            self.toast = None;
+            return;
+        };
+        let text = RichText::new(&t.text).font(theme::font(theme::M)).color(if t.error { p.red } else { p.ink });
+        // over an open dialog too, which would cover the error about what was clicked in it
+        let area = egui::Area::new(Id::unique("toast")).order(egui::Order::Tooltip);
+        area.anchor(egui::Align2::CENTER_TOP, [0.0, 16.0]).show(ctx, |ui| {
+            view::popup_frame(p).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_max_width(520.0);
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     // ---- dialogs ------------------------------------------------------------------------------------------------
 
     fn dialogs(&mut self, ui: &mut Ui, p: &Palette) {
@@ -2008,21 +2026,7 @@ impl eframe::App for App {
         self.models.insert(provider, models);
         self.act(actions, &ctx);
         self.dialogs(ui, &p);
-        if let Some(t) = &self.toast {
-            if util::now() > t.until {
-                self.toast = None;
-            } else {
-                let (text, error) = (t.text.clone(), t.error);
-                egui::Area::new(Id::unique("toast")).anchor(egui::Align2::CENTER_TOP, [0.0, 16.0]).show(&ctx, |ui| {
-                    view::popup_frame(&p).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                        ui.set_max_width(520.0);
-                        let color = if error { p.red } else { p.ink };
-                        ui.add(egui::Label::new(RichText::new(text).font(theme::font(theme::M)).color(color)).wrap());
-                    });
-                });
-                ctx.request_repaint_after(Duration::from_millis(500));
-            }
-        }
+        self.notice(&ctx, &p);
         if self.status.is_some() || self.login.is_some() || !self.model_jobs.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
@@ -2166,6 +2170,26 @@ mod tests {
             session::save_setting("request_user_input", json!(false)).unwrap();
             side.app.refresh();
             assert!(side.app.settings.progress && !side.app.settings.questions, "changed by another window");
+        });
+    }
+
+    #[test]
+    fn a_notice_is_painted_over_an_open_dialog() {
+        // Upstream d5b1274: the dialog covered the error about what was clicked in it.
+        session::tests::with_home(|home| {
+            let mut side = Side::new();
+            side.draw = |app, ui, p| {
+                app.dialogs(ui, p);
+                app.notice(ui.ctx(), p);
+            };
+            side.app.say("Could not rename it", true);
+            side.app.dialog = Some(Dialog::Rename { dir: home.to_path_buf(), text: "Notes".into() });
+            for _ in 0..3 {
+                side.frame(vec![]);
+            }
+            let at = |text: &str| side.texts.iter().position(|(t, _)| t == text);
+            let (notice, dialog) = (at("Could not rename it"), at("Rename the conversation"));
+            assert!(dialog.is_some() && notice > dialog, "the last text is on top: {:?}", side.texts);
         });
     }
 
