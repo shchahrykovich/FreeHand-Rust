@@ -1458,6 +1458,21 @@ fn a_rejected_request_that_carried_no_key_says_how_to_name_one() {
 }
 
 #[test]
+fn a_key_variable_that_is_not_set_is_not_called_a_rejected_key() {
+    // Upstream #1406: no key was sent, and the error said to check the key.
+    let fake = serve(vec![Reply::Status(401, r#"{"error": {"message": "Invalid API Key."}}"#.into())]);
+    let (_, (status, said)) = first_turn(json!({"provider": "openai-chat", "api_base": format!("{}/v1", fake.base),
+        "model": "some-model", "api_key_env": "FH_MISSING_KEY"}));
+    assert_eq!(status, "error");
+    assert_eq!(
+        said,
+        "127.0.0.1 asked for an API key and none was available (HTTP 401): Invalid API Key. $FH_MISSING_KEY is not set \
+         in Freehand's environment. Set it where Freehand starts, or save a key with `freehand login`."
+    );
+    assert_eq!(fake.requests.lock().unwrap()[0].header("authorization"), None);
+}
+
+#[test]
 fn listing_models_at_another_address_does_not_send_the_openai_key() {
     let list = || Reply::Status(200, r#"{"data": [{"id": "m1"}]}"#.into());
     let fake = serve(vec![list(), list()]);

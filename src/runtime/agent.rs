@@ -1652,6 +1652,13 @@ because waiting does not start a server"),
             401 => {
                 let fix = match env {
                     _ if chatgpt => format!("Run {} to sign in again.", self.login_hint),
+                    Some(env) if providers::api_key(&env).is_none() => {
+                        return format!(
+                            "{host} asked for an API key and none was available (HTTP 401): {detail} ${env} is not set \
+                             in Freehand's environment. Set it where Freehand starts, or save a key with {}.",
+                            self.login_hint
+                        )
+                    }
                     Some(env) => format!("Check the key in ${env}, or save a new one with {}.", self.login_hint),
                     // nothing was sent to refuse: the provider's own key stays with the provider's own address
                     None => {
