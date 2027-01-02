@@ -69,11 +69,13 @@ fn session_row(s: &session::Info) -> String {
 
 fn pick_session(cwd: &Path, wanted: Option<&str>, latest: bool) -> Option<PathBuf> {
     if let Some(w) = wanted.filter(|w| !w.is_empty()) {
-        let found = session::find(w);
-        if found.is_none() {
-            eprintln!("No single session matches '{w}'.");
+        let mut matches = session::matching_sessions(w);
+        match matches.len() {
+            1 => return matches.pop(),
+            0 => eprintln!("No single session matches '{w}'."),
+            _ => eprintln!("'{w}' is ambiguous."),
         }
-        return found;
+        return None;
     }
     let found = session::for_cwd(cwd, true);
     if found.is_empty() {
@@ -99,6 +101,9 @@ pub fn run_interactive(cwd: &Path, args: &Cli, overrides: Map<String, Value>) ->
     }
     let mut d =
         if args.cont || args.resume.is_some() { pick_session(cwd, args.resume.as_deref(), args.cont) } else { None };
+    if d.is_none() && args.resume.as_deref().is_some_and(|id| !id.is_empty()) {
+        return 2; // the welcome would hide the error, and the first message would go to an empty session
+    }
     let resumed = d.is_some();
     if let (Some(old), true) = (&d, args.fork) {
         match session::fork(old) {

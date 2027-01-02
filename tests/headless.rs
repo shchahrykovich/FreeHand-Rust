@@ -195,6 +195,54 @@ fn a_task_that_cannot_start_still_has_one_result_with_its_reason() {
     assert_eq!((plain.code, plain.out.as_str()), (2, ""), "without --json only stderr has it");
 }
 
+const TRUST: &str = "Do you trust the files in this folder?";
+
+/// Run it as from a terminal, and stop it when it asks about the folder: a new session would come next.
+fn run_in_a_terminal(m: &Machine, args: &[&str]) -> Run {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    let none = std::ptr::null_mut();
+    // SAFETY: openpty writes two new descriptors, which the OwnedFds then close; its other arguments may be null.
+    let (_master, slave) = unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, none, none.cast(), none.cast()), 0);
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let mut child = m.command(args).stdin(slave).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut err = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        err += &(line.unwrap() + "\n");
+        if err.contains(TRUST) {
+            child.kill().unwrap();
+            break;
+        }
+    }
+    Run { code: child.wait().unwrap().code().unwrap_or(-1), out: String::new(), err }
+}
+
+#[test]
+fn an_interactive_resume_without_one_match_never_starts_a_new_session() {
+    // Upstream #1435: the message went to an empty session, and the error was gone under the welcome.
+    let m = machine();
+    let sessions = m.home.join(".freehand/sessions");
+    for name in ["20261231-090000-aaaaaa", "20261231-090001-bbbbbb"] {
+        std::fs::create_dir_all(sessions.join(name)).unwrap();
+    }
+    let (missing, ambiguous) = ("No single session matches 'missing'.", "'20261231' is ambiguous.");
+    for (args, error) in [
+        (&["--resume", "missing"][..], missing),
+        (&["--resume", "20261231", "now apply it to the rest"], ambiguous),
+        (&["--fork", "--resume", "missing", "now apply it to the rest"], missing),
+        (&["--fork", "--resume", "20261231"], ambiguous),
+    ] {
+        let r = run_in_a_terminal(&m, args);
+        assert_eq!((r.code, r.err.trim()), (2, error), "{args:?}");
+        assert_eq!(m.sessions().len(), 2, "{args:?}");
+    }
+    // without an id there may be nothing to go on with: a new session is offered
+    let r = run_in_a_terminal(&m, &["-c"]);
+    assert!(r.err.contains(TRUST), "{} {}", r.code, r.err);
+}
+
 #[test]
 fn a_missing_key_does_not_echo_the_name_of_a_custom_variable() {
     let m = machine();
